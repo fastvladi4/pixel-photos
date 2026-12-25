@@ -136,8 +136,8 @@ def _lan_key_guard():
     provided = request.headers.get("X-LAN-Key") or request.args.get("key") or ""
     if provided == lan_key:
         return None
-    if request.path in ("/", "/favicon.ico"):
-        return None  # HTML страница загрузится и покажет форму ввода ключа
+    if request.path in ("/", "/favicon.ico", "/api/system/qr.svg"):
+        return None  # HTML и картинка QR загрузятся без ключа (ключ вводится в модалке один раз)
     return jsonify({"error": "Требуется ключ доступа локальной сети (LAN key)", "code": "lan_key_required"}), 401
 
 
@@ -1707,23 +1707,27 @@ def download_lan_ctx_launcher_py():
 def download_lan_client_bat():
     server = (request.args.get("server") or request.url_root.rstrip("/")).strip()
     server = "".join(ch for ch in server if ch not in '"&|^<>%\r\n').rstrip("/")
+    key = "".join(ch for ch in str(request.args.get("key") or "").strip() if ch.isalnum() or ch in "-_")[:64]
+    key_qs = f"?key={key}" if key else ""
     bat = f"""@echo off
 chcp 65001 > nul
 setlocal
 set "SERVER_URL={server}"
+set "LAN_KEY={key}"
+set "LAN_KEY_QS={key_qs}"
 set "APP_DIR=%APPDATA%\\PixelPhotosClient"
 if not exist "%APP_DIR%" mkdir "%APP_DIR%"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Invoke-WebRequest -Uri '%SERVER_URL%/api/client/pixel_client.py' -OutFile '%APP_DIR%\\pixel_client.py' -UseBasicParsing"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Invoke-WebRequest -Uri '%SERVER_URL%/api/client/pixel_client.py%LAN_KEY_QS%' -OutFile '%APP_DIR%\\pixel_client.py' -UseBasicParsing"
 if errorlevel 1 (
     echo Failed to download pixel_client.py from %SERVER_URL%.
     pause
     exit /b 1
 )
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Invoke-WebRequest -Uri '%SERVER_URL%/api/client/context_menu_launcher.py' -OutFile '%APP_DIR%\\context_menu_launcher.py' -UseBasicParsing"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Invoke-WebRequest -Uri '%SERVER_URL%/api/client/context_menu_launcher.py%LAN_KEY_QS%' -OutFile '%APP_DIR%\\context_menu_launcher.py' -UseBasicParsing"
 set "PYCMD=python"
 where python.exe >nul 2>nul
 if errorlevel 1 set "PYCMD=py"
-"%PYCMD%" "%APP_DIR%\\pixel_client.py" install --server "%SERVER_URL%"
+"%PYCMD%" "%APP_DIR%\\pixel_client.py" install --server "%SERVER_URL%" --lan-key "%LAN_KEY%"
 if errorlevel 1 (
     echo Installation stopped. Check the message above.
     pause

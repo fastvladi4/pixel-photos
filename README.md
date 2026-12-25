@@ -431,7 +431,7 @@ venv\Scripts\python.exe -m unittest discover -s tests -v
 ├── docs/
 │   ├── AUTH_DATA_CAPTURE.md     # запасные способы (если браузер не подошёл)
 │   └── screenshots/             # скриншоты для README
-├── tests/                       # unittest: 79 тестов
+├── tests/                       # unittest: 80 тестов
 ├── data/                        # auth_data.txt, tokens.json, history.db (не коммитить)
 ├── logs/                        # app.log, failed_skipped_files.log (не коммитить)
 ├── requirements.txt

@@ -1825,16 +1825,20 @@ function selectedLanUrl() {
 
 function updateLanQrAndLinks() {
     const url = selectedLanUrl();
-    const key = ($('lan-key-input') && $('lan-key-input').value.trim()) || '';
+    const typed = ($('lan-key-input') && $('lan-key-input').value.trim()) || '';
+    const key = typed || state.lanKeySaved || '';
     const fullUrl = key ? `${url}/?key=${encodeURIComponent(key)}` : url;
     const box = $('lan-qr-box');
     if (box) box.innerHTML = `<img src="/api/system/qr.svg?text=${encodeURIComponent(fullUrl)}" alt="QR-код ссылки на сервер">`;
     const bat = $('lan-client-bat');
-    if (bat) bat.href = `/api/client/install-client.bat?server=${encodeURIComponent(url)}`;
+    if (bat) bat.href = `/api/client/install-client.bat?server=${encodeURIComponent(url)}${key ? `&key=${encodeURIComponent(key)}` : ''}`;
+    const fw = $('lan-firewall-bat');
+    if (fw) fw.href = `/api/system/open-firewall.bat${key ? `?key=${encodeURIComponent(key)}` : ''}`;
 }
 
 function applySystemStateToForm(s) {
     if (!s) return;
+    if (typeof s.lan_key === 'string' && document.activeElement !== $('lan-key-input')) state.lanKeySaved = s.lan_key;
     if ($('sys-autostart-cb')) $('sys-autostart-cb').checked = Boolean(s.autostart);
     if ($('sys-ctx-cb')) $('sys-ctx-cb').checked = Boolean(s.context_menu);
     if ($('sys-ctx-server') && document.activeElement !== $('sys-ctx-server')) $('sys-ctx-server').value = s.context_server_url || '';

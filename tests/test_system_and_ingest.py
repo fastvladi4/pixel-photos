@@ -463,6 +463,22 @@ class ContextDraftTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class LanKeyAndUploaderOptimizationTests(unittest.TestCase):
+    def test_lan_client_bat_carries_sanitized_key_to_downloads_and_install(self):
+        client = app_module.app.test_client()
+        r = client.get("/api/client/install-client.bat?server=http://192.168.1.50:5000&key=myLAN-key_1", environ_base={"REMOTE_ADDR": "127.0.0.1"})
+        self.assertEqual(r.status_code, 200)
+        text = r.data.decode("ascii")
+        self.assertIn("\r\n", text)
+        self.assertIn('set "LAN_KEY=myLAN-key_1"', text)
+        self.assertIn("/api/client/pixel_client.py%LAN_KEY_QS%", text)
+        self.assertIn('install --server "%SERVER_URL%" --lan-key "%LAN_KEY%"', text)
+
+        # Попытка подсунуть кавычки/операторы в ключ санитизируется
+        r_bad = client.get('/api/client/install-client.bat?key=abc%22%26bad%3D1', environ_base={"REMOTE_ADDR": "127.0.0.1"})
+        t_bad = r_bad.data.decode("ascii")
+        self.assertIn('set "LAN_KEY=abcbad1"', t_bad)
+        self.assertNotIn('set "LAN_KEY=abc"', t_bad)
+
     def test_lan_key_guard_blocks_remote_without_key_and_allows_loopback(self):
         fake_auth = mock.MagicMock()
         fake_auth.get_status.return_value = {"authenticated": True, "email": "test@example.com"}
