@@ -193,6 +193,7 @@ class Bridge:
         self.server = config.get("server", "http://127.0.0.1:5000").rstrip("/")
         self.watch_folder = Path(config.get("watch_folder") or str(find_sharex_screenshots_dir()))
         self.album_name = config.get("album_name") or ""
+        self.album_from_parent = bool(config.get("album_from_parent", False))
         self.archive = bool(config.get("archive", False))
         self.favorite = bool(config.get("favorite", False))
         self.poll_interval = float(config.get("poll_interval") or 3.0)
@@ -203,6 +204,8 @@ class Bridge:
         self.server_python = config.get("server_python") or sys.executable
         self._last_server_check = 0.0
         self._server_started = False
+        self._config_mtime = 0.0
+        self._config_check_ts = 0.0
 
         state = load_json(STATE_PATH, {})
         self.processed = state.get("processed", {})
@@ -215,6 +218,39 @@ class Bridge:
         self._last_state_save = time.time()
         self._last_status_write = time.time()
 
+    def apply_config(self, config: dict) -> None:
+        """Горячее применение настроек из файла без потери истории processed."""
+        self.server = config.get("server", self.server).rstrip("/")
+        self.watch_folder = Path(config.get("watch_folder") or self.watch_folder)
+        self.album_name = config.get("album_name") or ""
+        self.album_from_parent = bool(config.get("album_from_parent", self.album_from_parent))
+        self.archive = bool(config.get("archive", self.archive))
+        self.favorite = bool(config.get("favorite", self.favorite))
+        self.poll_interval = float(config.get("poll_interval") or self.poll_interval)
+        self.settle_seconds = float(config.get("settle_seconds") or self.settle_seconds)
+        self.start_after = float(config.get("start_after") or self.start_after)
+        self.sync_existing = bool(config.get("sync_existing", False))
+        self.server_app_path = config.get("server_app_path") or self.server_app_path
+        self.server_python = config.get("server_python") or self.server_python
+
+    def check_config_reload(self) -> None:
+        now = time.time()
+        if now - self._config_check_ts < 2.0:
+            return
+        self._config_check_ts = now
+        try:
+            mtime = CONFIG_PATH.stat().st_mtime
+        except OSError:
+            return
+        if self._config_mtime and abs(mtime - self._config_mtime) > 1e-6:
+            cfg = load_json(CONFIG_PATH, None)
+            if cfg:
+                self.apply_config(cfg)
+                self.pending_sizes.clear()
+                self.failures.clear()
+                log("Настройки помощника обновлены из файла конфигурации")
+        self._config_mtime = mtime
+
     def write_status(self) -> None:
         save_json_atomic(STATUS_PATH, {
             "running": True,
@@ -223,6 +259,8 @@ class Bridge:
             "server": self.server,
             "watch_folder": str(self.watch_folder),
             "album_name": self.album_name,
+            "archive": self.archive,
+            "album_from_parent": self.album_from_parent,
             "uploaded_this_session": self.uploaded_count,
             "errors_this_session": self.error_count,
             "last_upload": self.last_upload,
@@ -298,8 +336,14 @@ class Bridge:
             "last_modified": str(int(mtime * 1000)),
             "original_name": os.path.basename(path),
         }
-        if self.album_name:
-            fields["album_name"] = self.album_name
+        album = self.album_name
+        if self.album_from_parent:
+            # Например: Screenshots\\2026-12\\shot.png -> альбом «2026-12»
+            parent_name = os.path.basename(os.path.dirname(os.path.abspath(path)).rstrip("\\/"))
+            if parent_name:
+                album = parent_name
+        if album:
+            fields["album_name"] = album
         try:
             result = upload_file(self.server, path, fields)
             self.processed[path] = [size, mtime, time.time()]
@@ -356,9 +400,11 @@ class Bridge:
         PID_PATH.write_text(str(os.getpid()), encoding="ascii")
         log(f"ShareX Bridge запущен: папка={self.watch_folder}, сервер={self.server}, альбом={self.album_name or '-'}")
         try:
+            self.check_config_reload()
             self.write_status()
             self.ensure_local_server()
             while True:
+                self.check_config_reload()
                 self.ensure_local_server()
                 for path, size, mtime in self.scan_files():
                     if self.is_candidate(path, size, mtime) and self.is_stable(path, size):
@@ -493,11 +539,17 @@ def install(args) -> int:
     default_venv_py = project_root / "venv" / "Scripts" / "python.exe"
     server_python = existing_cfg.get("server_python") or (str(default_venv_py) if default_venv_py.exists() else sys.executable)
 
+    archive_default = existing_cfg.get("archive", True)
+    archive = True if args.archive else (False if args.no_archive else bool(archive_default))
+    album_parent_default = existing_cfg.get("album_from_parent", True)
+    album_from_parent = True if args.album_from_parent else (False if args.no_album_from_parent else bool(album_parent_default))
+
     config = {
         "server": server,
         "watch_folder": watch_folder,
         "album_name": args.album if args.album is not None else existing_cfg.get("album_name", ""),
-        "archive": bool(args.archive or existing_cfg.get("archive", False)),
+        "album_from_parent": album_from_parent,
+        "archive": archive,
         "favorite": bool(args.favorite or existing_cfg.get("favorite", False)),
         "poll_interval": 3.0,
         "settle_seconds": 2.0,
@@ -524,7 +576,8 @@ def install(args) -> int:
     print("ShareX Auto-Bridge установлен и запущен.")
     print(f"  Папка скриншотов: {watch_folder}")
     print(f"  Сервер Pixel Photos: {server}")
-    print(f"  Альбом: {config['album_name'] or '(без альбома)'}")
+    print(f"  Альбом: {'по имени папки (например, 2026-12)' if config['album_from_parent'] else (config['album_name'] or '(без альбома)')}")
+    print(f"  В Архив (скрытые): {'да' if config['archive'] else 'нет'}")
     print(f"  Загружать старые скриншоты: {'да' if args.sync_existing else 'нет — только новые после включения'}")
     print("Твои горячие клавиши ShareX не менялись: просто делай скриншоты как обычно.")
     print("Проверить статус: python sharex_bridge.py status")
@@ -566,6 +619,9 @@ def main() -> int:
     p_install.add_argument("--folder", help="Папка скриншотов ShareX (по умолчанию определяется автоматически)")
     p_install.add_argument("--album", help="Альбом для скриншотов (необязательно)")
     p_install.add_argument("--archive", action="store_true", help="Добавлять в архив (скрытые)")
+    p_install.add_argument("--no-archive", action="store_true", help="Не добавлять в архив")
+    p_install.add_argument("--album-from-parent", action="store_true", help="Альбом по имени папки, куда попал файл")
+    p_install.add_argument("--no-album-from-parent", action="store_true", help="Не создавать альбом по имени папки")
     p_install.add_argument("--favorite", action="store_true", help="Добавлять в избранное")
     p_install.add_argument("--sync-existing", action="store_true", help="Загрузить и уже существующие скриншоты в папке")
     p_install.add_argument("--no-startup", action="store_true", help="Не добавлять в автозагрузку Windows")

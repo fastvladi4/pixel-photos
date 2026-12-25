@@ -31,6 +31,7 @@
         <symbol id="i-moon" viewBox="0 0 24 24"><path d="M9.37 5.51A7.35 7.35 0 0 0 9.1 7.5c0 4.08 3.32 7.4 7.4 7.4.68 0 1.35-.09 1.99-.27A7.014 7.014 0 0 1 12 19c-3.86 0-7-3.14-7-7 0-2.93 1.81-5.45 4.37-6.49zM12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.389 5.389 0 0 1-4.4 2.26 5.403 5.403 0 0 1-3.14-9.8c-.44-.06-.9-.1-1.36-.1z"/></symbol>
         <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></symbol>
         <symbol id="i-archive" viewBox="0 0 24 24"><path d="M20.54 5.23l-1.39-1.68C18.88 3.21 18.47 3 18 3H6c-.47 0-.88.21-1.16.55L3.46 5.23C3.17 5.57 3 6.02 3 6.5V19c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V6.5c0-.48-.17-.93-.46-1.27zM12 17.5L6.5 12H10v-2h4v2h3.5L12 17.5zM5.12 5l.81-1h12l.94 1H5.12z"/></symbol>
+        <symbol id="i-settings" viewBox="0 0 24 24"><path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"/></symbol>
     </svg>
 
     <div class="app">
@@ -43,6 +44,9 @@
                 </div>
             </div>
             <div class="top-actions">
+                <button class="icon-btn" id="settings-btn" type="button" title="Настройки приложения и ShareX">
+                    <svg><use href="#i-settings"/></svg>
+                </button>
                 <button class="icon-btn" id="theme-toggle-btn" type="button" title="Переключить тему">
                     <svg><use href="#i-moon"/></svg>
                 </button>
@@ -123,6 +127,31 @@
                         </div>
                         <div class="field-hint">Файлы читаются напрямую с диска и отправляются в Google Photos — без копирования через браузер.</div>
                     </div>
+
+                    <!-- Дерево папок/файлов для точечного выбора -->
+                    <div class="tree-panel" id="tree-panel" hidden>
+                        <div class="tree-toolbar">
+                            <input type="text" id="tree-filter" class="tree-filter" placeholder="Фильтр по имени..." autocomplete="off">
+                            <div class="tree-tools">
+                                <button class="tree-tool-btn" id="tree-expand-all" type="button">Развернуть</button>
+                                <button class="tree-tool-btn" id="tree-collapse-all" type="button">Свернуть</button>
+                                <button class="tree-tool-btn" id="tree-check-all" type="button">Все ✓</button>
+                                <button class="tree-tool-btn" id="tree-uncheck-all" type="button">Снять</button>
+                                <button class="tree-tool-btn" id="tree-close-btn" type="button" title="Отключить выбор деревом">✕</button>
+                            </div>
+                        </div>
+                        <div class="tree-summary" id="tree-summary"></div>
+                        <div class="tree-scroll">
+                            <div class="tree-header">
+                                <span>Название</span>
+                                <span title="В избранное">★</span>
+                                <span title="В Архив (скрытые)">Архив</span>
+                                <span>Размер</span>
+                                <span>Создан</span>
+                            </div>
+                            <div class="tree-body" id="tree-body"></div>
+                        </div>
+                    </div>
                     <div class="options-grid">
                         <div class="field">
                             <label for="pc-media-type">Тип файлов</label>
@@ -163,8 +192,9 @@
                         <label class="switch"><input type="checkbox" id="pc-favorite"><span class="switch-track"><span class="switch-thumb"></span></span><span>В избранное</span></label>
                     </div>
                     <div class="actions">
+                        <button class="btn tonal" id="tree-btn" type="button"><svg class="icon sm"><use href="#i-folder"/></svg>Дерево</button>
                         <button class="btn tonal" id="scan-btn" type="button"><svg class="icon sm"><use href="#i-search"/></svg>Проверить</button>
-                        <button class="btn filled" id="path-upload-btn" type="button"><svg class="icon sm"><use href="#i-upload"/></svg>Загрузить папку</button>
+                        <button class="btn filled" id="path-upload-btn" type="button"><svg class="icon sm"><use href="#i-upload"/></svg><span id="path-upload-label">Загрузить папку</span></button>
                     </div>
                     <div id="scan-info" class="scan-info"></div>
                 </div>
@@ -383,6 +413,98 @@
                 <button class="btn tonal" id="auth-data-btn" type="button">Сохранить auth_data</button>
                 <div id="auth-data-status" class="manual-status"></div>
             </details>
+        </div>
+    </dialog>
+
+    <!-- Диалог настроек -->
+    <dialog id="settings-dialog" class="md-dialog settings-dialog">
+        <div class="dialog-header">
+            <div class="dialog-icon"><svg><use href="#i-settings"/></svg></div>
+            <div class="dialog-title-wrap">
+                <div class="dialog-title">Настройки</div>
+                <div class="dialog-sub">Параметры загрузки по умолчанию и ShareX авто-загрузки</div>
+            </div>
+            <button class="icon-btn" id="settings-close-btn" type="button" title="Закрыть"><svg><use href="#i-close"/></svg></button>
+        </div>
+        <div class="dialog-body">
+            <div class="tabs" role="tablist" style="margin: 0 0 14px;">
+                <button class="tab active" type="button" id="set-tab-app-btn" role="tab">Приложение</button>
+                <button class="tab" type="button" id="set-tab-sharex-btn" role="tab">ShareX авто-загрузка</button>
+            </div>
+
+            <div id="set-panel-app">
+                <p class="dialog-hint" style="margin-bottom: 12px;">Эти значения подставляются по умолчанию в форму загрузки при открытии приложения. Отдельную загрузку всё равно можно менять перед запуском.</p>
+                <div class="options-grid options-grid-2">
+                    <div class="field">
+                        <label for="set-workers">Потоков загрузки по умолчанию</label>
+                        <select id="set-workers" class="input select">
+                            <option value="1">1</option><option value="2">2</option><option value="3">3</option>
+                            <option value="4">4</option><option value="6">6</option><option value="8">8</option>
+                        </select>
+                    </div>
+                    <div class="field">
+                        <label for="set-album-mode">Альбомы по умолчанию</label>
+                        <select id="set-album-mode" class="input select">
+                            <option value="per_folder">По папкам</option>
+                            <option value="single">Один альбом на всё</option>
+                            <option value="none">Не создавать</option>
+                        </select>
+                    </div>
+                    <div class="field">
+                        <label for="set-media-type">Тип файлов по умолчанию</label>
+                        <select id="set-media-type" class="input select">
+                            <option value="all">Все медиа</option>
+                            <option value="image">Только фото</option>
+                            <option value="video">Только видео</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="switch-column">
+                    <label class="switch"><input type="checkbox" id="set-archive"><span class="switch-track"><span class="switch-thumb"></span></span><span>В Архив (скрытые) по умолчанию</span></label>
+                    <label class="switch"><input type="checkbox" id="set-favorite"><span class="switch-track"><span class="switch-thumb"></span></span><span>В избранное по умолчанию</span></label>
+                    <label class="switch"><input type="checkbox" id="set-recursive"><span class="switch-track"><span class="switch-thumb"></span></span><span>Включая подпапки</span></label>
+                    <label class="switch"><input type="checkbox" id="set-skip"><span class="switch-track"><span class="switch-thumb"></span></span><span>Пропускать уже загруженные</span></label>
+                </div>
+                <div class="actions" style="margin-top: 16px;">
+                    <button class="btn filled" id="save-app-settings-btn" type="button">Сохранить настройки приложения</button>
+                </div>
+                <div id="app-settings-status" class="manual-status"></div>
+            </div>
+
+            <div id="set-panel-sharex" hidden>
+                <div id="sharex-status-box" class="info-banner" style="margin-bottom: 12px;">Загрузка статуса...</div>
+                <div class="actions" style="margin-bottom: 14px;">
+                    <button class="btn tonal" data-sx-action="start" type="button">Старт</button>
+                    <button class="btn tonal" data-sx-action="stop" type="button">Стоп</button>
+                    <button class="btn tonal" data-sx-action="restart" type="button">Перезапуск</button>
+                    <button class="btn text" id="sharex-refresh-btn" type="button">Обновить</button>
+                </div>
+                <div class="field">
+                    <label for="sx-server">Сервер Pixel Photos</label>
+                    <input type="text" id="sx-server" class="input" placeholder="http://127.0.0.1:5000">
+                </div>
+                <div class="field">
+                    <label for="sx-folder">Папка скриншотов ShareX</label>
+                    <input type="text" id="sx-folder" class="input" placeholder="C:\...\ShareX\Screenshots">
+                </div>
+                <div class="switch-column">
+                    <label class="switch"><input type="checkbox" id="sx-archive"><span class="switch-track"><span class="switch-thumb"></span></span><span>В Архив (скрытые) — по умолчанию включено</span></label>
+                    <label class="switch"><input type="checkbox" id="sx-album-from-parent"><span class="switch-track"><span class="switch-thumb"></span></span><span>Альбом по имени папки (например, <code>2026-12</code>) — по умолчанию включено</span></label>
+                    <label class="switch"><input type="checkbox" id="sx-favorite"><span class="switch-track"><span class="switch-thumb"></span></span><span>В избранное</span></label>
+                    <label class="switch"><input type="checkbox" id="sx-autostart"><span class="switch-track"><span class="switch-thumb"></span></span><span>Автозагрузка помощника в Windows</span></label>
+                    <label class="switch"><input type="checkbox" id="sx-sync-existing"><span class="switch-track"><span class="switch-thumb"></span></span><span>Загружать и старые скриншоты из папки (пока выкл. — только новые)</span></label>
+                </div>
+                <div class="field" style="margin-top: 12px;">
+                    <label for="sx-album-name">Фиксированное имя альбома (если альбом по имени папки выключен)</label>
+                    <input type="text" id="sx-album-name" class="input" placeholder="Необязательно">
+                </div>
+                <div class="actions">
+                    <button class="btn filled" id="save-sharex-settings-btn" type="button">Сохранить и применить</button>
+                    <button class="btn tonal" id="sx-reset-baseline-btn" type="button" title="Начать загрузку только со скриншотов, созданных после этого момента">Только новые с этого момента</button>
+                </div>
+                <div id="sharex-settings-status" class="manual-status"></div>
+                <p class="dialog-hint" style="margin-top: 10px;">Помощник работает на машине сервера Pixel Photos и подхватывает настройки из файла за несколько секунд (без перезапуска).</p>
+            </div>
         </div>
     </dialog>
 

@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -23,6 +24,7 @@ from typing import List
 from flask import Flask, Response, jsonify, redirect, render_template, request
 from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 
+from backend.core.app_settings import load_settings, save_settings
 from backend.core.auth_manager import AuthManager
 from backend.core.browser_login import BrowserLoginManager
 from backend.core.google_auth import (
@@ -32,6 +34,11 @@ from backend.core.google_auth import (
     validate_photos_credential,
 )
 from backend.core.jobs import JobManager, Ledger, scan_media_paths
+from backend.core.sharex_bridge_manager import (
+    apply_bridge_settings,
+    control_bridge,
+    get_bridge_info,
+)
 from backend.core.sharex_config import build_custom_uploader
 from backend.core.uploader import GooglePhotosUploader
 from backend.utils.file_utils import (
@@ -44,6 +51,8 @@ from backend.utils.file_utils import (
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 LOGS_DIR = BASE_DIR / "logs"
+SETTINGS_PATH = str(DATA_DIR / "app_settings.json")
+APP_PORT = int(os.environ.get("GP_PORT", "5000"))
 DATA_DIR.mkdir(exist_ok=True)
 LOGS_DIR.mkdir(exist_ok=True)
 
@@ -334,21 +343,45 @@ def upload_path():
         if not auth_manager.is_authenticated():
             return jsonify({"error": "Аккаунт не подключён. Войдите через Google."}), 401
         data = request.get_json(force=True, silent=True) or {}
-        raw_path = (data.get("path") or "").strip().strip('"')
-        if not raw_path:
-            return jsonify({"error": "Укажите путь к папке или файлу на ПК"}), 400
         recursive = bool(data.get("recursive", True))
         skip_uploaded = bool(data.get("skip_uploaded", True))
         media_type = data.get("media_type") or "all"
         if media_type not in ("all", "image", "video"):
             media_type = "all"
-        paths = scan_media_paths(raw_path, recursive=recursive, media_type=media_type)
-        if not paths:
-            return jsonify({"error": "В указанном пути нет поддерживаемых медиафайлов"}), 400
 
-        abs_raw = os.path.abspath(raw_path)
-        root_dir = abs_raw if os.path.isdir(abs_raw) else os.path.dirname(abs_raw)
-        root_name = os.path.basename(root_dir.rstrip("\\/")) or "Album"
+        item_flags = {}
+        items = data.get("items")
+        if isinstance(items, list) and items:
+            paths = []
+            for entry in items[:100000]:
+                if not isinstance(entry, dict):
+                    continue
+                p = os.path.abspath(str(entry.get("path") or ""))
+                if not os.path.isfile(p) or not is_supported_media(p):
+                    continue
+                paths.append(p)
+                item_flags[p] = {
+                    "favorite": bool(entry.get("favorite")),
+                    "archive": bool(entry.get("archive")),
+                }
+            if not paths:
+                return jsonify({"error": "Не выбрано поддерживаемых файлов"}), 400
+            dirs = [os.path.dirname(p) for p in paths]
+            try:
+                root_dir = os.path.commonpath(dirs)
+            except ValueError:
+                root_dir = dirs[0]
+            root_name = os.path.basename(root_dir.rstrip("\\/")) or "Album"
+        else:
+            raw_path = (data.get("path") or "").strip().strip('"')
+            if not raw_path:
+                return jsonify({"error": "Укажите путь к папке или файлу на ПК"}), 400
+            paths = scan_media_paths(raw_path, recursive=recursive, media_type=media_type)
+            if not paths:
+                return jsonify({"error": "В указанном пути нет поддерживаемых медиафайлов"}), 400
+            abs_raw = os.path.abspath(raw_path)
+            root_dir = abs_raw if os.path.isdir(abs_raw) else os.path.dirname(abs_raw)
+            root_name = os.path.basename(root_dir.rstrip("\\/")) or "Album"
 
         try:
             workers = int(data.get("workers") or 3)
@@ -372,6 +405,7 @@ def upload_path():
             root_name=root_name,
             archive=archive,
             favorite=favorite,
+            item_flags=item_flags or None,
         )
         return jsonify({"success": True, "job": job})
     except Exception as exc:  # noqa: BLE001
@@ -720,6 +754,168 @@ def upload_zip():
         return jsonify({"success": True, "job": job, "extracted": len(files), "zip_name": os.path.basename(zip_path)})
     except Exception as exc:  # noqa: BLE001
         logger.exception("Ошибка обработки ZIP-архива")
+        return jsonify({"error": str(exc)}), 500
+
+
+# ---------------------------------------------------------------------------
+# Настройки приложения и ShareX Auto-Bridge
+# ---------------------------------------------------------------------------
+
+@app.route("/api/settings", methods=["GET"])
+def settings_get():
+    return jsonify({
+        "app": load_settings(SETTINGS_PATH),
+        "sharex": get_bridge_info(APP_PORT),
+    })
+
+
+@app.route("/api/settings/app", methods=["POST"])
+def settings_app_save():
+    try:
+        data = request.get_json(force=True, silent=True) or {}
+        saved = save_settings(SETTINGS_PATH, data)
+        return jsonify({"success": True, "app": saved})
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": str(exc)}), 400
+
+
+@app.route("/api/settings/sharex", methods=["POST"])
+def settings_sharex_save():
+    try:
+        data = request.get_json(force=True, silent=True) or {}
+        reset_baseline = bool(data.get("reset_baseline", False))
+        autostart = data.get("autostart", True)
+        ensure_running = data.get("ensure_running", True)
+        info = apply_bridge_settings(
+            data,
+            port=APP_PORT,
+            reset_baseline=reset_baseline,
+            autostart=bool(autostart),
+            ensure_running=bool(ensure_running),
+        )
+        return jsonify({"success": True, "sharex": info})
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Ошибка сохранения настроек ShareX")
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/sharex/bridge/control", methods=["POST"])
+def sharex_bridge_control():
+    try:
+        data = request.get_json(force=True, silent=True) or {}
+        info = control_bridge(data.get("action") or "", APP_PORT)
+        return jsonify({"success": True, "sharex": info})
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Ошибка управления ShareX bridge")
+        return jsonify({"error": str(exc)}), 500
+
+
+# ---------------------------------------------------------------------------
+# Дерево папок (для выбора галочками подпапок/файлов, архива и избранного)
+# ---------------------------------------------------------------------------
+
+_SKIP_DIRS = {".git", "$recycle.bin", "system volume information", "node_modules", "__pycache__"}
+
+
+def _ext_allowed(ext: str, media_type: str) -> bool:
+    if ext in IMAGE_EXTENSIONS:
+        return media_type in ("all", "image")
+    if ext in VIDEO_EXTENSIONS:
+        return media_type in ("all", "video")
+    return False
+
+
+def _build_tree_node(path: str, name: str, budget: list, media_type: str):
+    """Рекурсивно строит узел дерева медиафайлов/папок с размером и датой создания."""
+    if budget[0] <= 0:
+        return None
+    budget[0] -= 1
+    children = []
+    try:
+        with os.scandir(path) as entries:
+            entries_list = sorted(entries, key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()))
+    except OSError:
+        entries_list = []
+
+    for entry in entries_list:
+        if budget[0] <= 0:
+            break
+        try:
+            if entry.is_symlink():
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                if entry.name.lower() in _SKIP_DIRS:
+                    continue
+                child = _build_tree_node(entry.path, entry.name, budget, media_type)
+                if child is not None and child.get("file_count", 0) > 0:
+                    children.append(child)
+            else:
+                ext = os.path.splitext(entry.name)[1].lower()
+                if not _ext_allowed(ext, media_type):
+                    continue
+                st = entry.stat(follow_symlinks=False)
+                children.append({
+                    "type": "file",
+                    "name": entry.name,
+                    "path": entry.path,
+                    "size": int(st.st_size),
+                    "file_count": 1,
+                    "created": float(st.st_ctime),
+                    "mtime": float(st.st_mtime),
+                    "children": [],
+                })
+        except OSError:
+            continue
+
+    try:
+        st_root = os.stat(path)
+        created = float(st_root.st_ctime)
+        mtime = float(st_root.st_mtime)
+    except OSError:
+        created = time.time()
+        mtime = created
+
+    size = sum(c["size"] for c in children)
+    file_count = sum(c["file_count"] for c in children)
+    return {
+        "type": "dir",
+        "name": name,
+        "path": path,
+        "size": size,
+        "file_count": file_count,
+        "created": created,
+        "mtime": mtime,
+        "children": children,
+    }
+
+
+@app.route("/api/fs/tree", methods=["POST"])
+def fs_tree():
+    try:
+        data = request.get_json(force=True, silent=True) or {}
+        raw_path = (data.get("path") or "").strip().strip('"')
+        if not raw_path:
+            return jsonify({"error": "Укажите путь к папке"}), 400
+        abs_path = os.path.abspath(raw_path)
+        if not os.path.isdir(abs_path):
+            return jsonify({"error": f"Папка не найдена: {abs_path}"}), 400
+        media_type = data.get("media_type") or "all"
+        if media_type not in ("all", "image", "video"):
+            media_type = "all"
+        budget = [int(data.get("max_nodes") or 20000)]
+        root = _build_tree_node(abs_path, os.path.basename(abs_path.rstrip("\\/")) or abs_path, budget, media_type)
+        return jsonify({
+            "success": True,
+            "root": root,
+            "truncated": budget[0] <= 0,
+            "root_path": abs_path,
+        })
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Ошибка построения дерева папок")
         return jsonify({"error": str(exc)}), 500
 
 

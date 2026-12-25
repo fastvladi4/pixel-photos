@@ -211,6 +211,7 @@ class JobManager:
         favorite: bool = False,
         cleanup_dir: Optional[str] = None,
         album_key_namespace: Optional[str] = None,
+        item_flags: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         workers = max(1, min(8, int(workers or 3)))
         if album_mode not in ("per_folder", "single", "none"):
@@ -251,6 +252,11 @@ class JobManager:
                 "favorite": bool(favorite),
                 "cleanup_dir": cleanup_dir,
                 "album_key_namespace": album_key_namespace,
+                "item_flags": {
+                    os.path.abspath(k): (bool(v.get("favorite")), bool(v.get("archive")))
+                    for k, v in (item_flags or {}).items()
+                    if isinstance(v, dict)
+                },
             },
         }
         with self._lock:
@@ -325,11 +331,15 @@ class JobManager:
                     "file_size": stat.st_size,
                 }
 
+        flags_map = options.get("item_flags") or {}
+        item_flag = flags_map.get(os.path.abspath(path))
+        archive_flag = item_flag[1] if item_flag is not None else options["archive"]
+        favorite_flag = item_flag[0] if item_flag is not None else options["favorite"]
         result = self.uploader.upload_media(
             path,
             folder_name=options["folder_name"],
-            archive=options["archive"],
-            favorite=options["favorite"],
+            archive=archive_flag,
+            favorite=favorite_flag,
         )
         result.setdefault("path", path)
         try:

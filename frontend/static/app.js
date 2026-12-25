@@ -390,7 +390,15 @@ function initPathOptions() {
 async function uploadPath() {
     if (!requireAuth()) return;
     const path = $('pc-path').value.trim();
-    if (!path) {
+    let items = null;
+    if (treeState.loaded) {
+        const selected = getSelectedTreeFiles();
+        if (!selected.length) {
+            scanBanner('В дереве не отмечено ни одного файла для загрузки (галочка слева в названии)', 'error');
+            return;
+        }
+        items = selected.map((n) => ({ path: n.path, archive: Boolean(n.arc), favorite: Boolean(n.fav) }));
+    } else if (!path) {
         scanBanner('Укажите путь к папке или файлу на компьютере', 'error');
         return;
     }
@@ -398,26 +406,29 @@ async function uploadPath() {
     button.disabled = true;
     $('zip-upload-btn').disabled = true;
     try {
+        const payload = {
+            recursive: $('pc-recursive').checked,
+            skip_uploaded: $('pc-skip').checked,
+            media_type: $('pc-media-type').value,
+            workers: parseInt($('pc-workers').value, 10) || 3,
+            album_mode: $('pc-album-mode').value,
+            album_name: $('pc-album-name').value.trim() || null,
+            archive: $('pc-archive').checked,
+            favorite: $('pc-favorite').checked,
+        };
+        if (items) payload.items = items;
+        else payload.path = path;
+
         const response = await fetch('/api/upload/path', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                path,
-                recursive: $('pc-recursive').checked,
-                skip_uploaded: $('pc-skip').checked,
-                media_type: $('pc-media-type').value,
-                workers: parseInt($('pc-workers').value, 10) || 3,
-                album_mode: $('pc-album-mode').value,
-                album_name: $('pc-album-name').value.trim() || null,
-                archive: $('pc-archive').checked,
-                favorite: $('pc-favorite').checked,
-            }),
+            body: JSON.stringify(payload),
         });
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || 'Не удалось запустить загрузку');
         state.activeJobId = data.job.id;
         $('job-card').hidden = false;
-        $('job-title').textContent = 'Загрузка папки';
+        $('job-title').textContent = items ? 'Загрузка выбранных файлов из дерева' : 'Загрузка папки';
         $('job-sub').textContent = `Файлов в очереди: ${data.job.total} · потоков: ${data.job.workers}`;
         $('job-albums').innerHTML = '';
         $('job-chip-albums').hidden = true;
@@ -517,14 +528,15 @@ async function pickNativePath(url, inputId, buttonId, busyText) {
     }
 }
 
-function pickFolder() {
-    return pickNativePath('/api/dialog/select-folder', 'pc-path', 'pc-pick-btn', 'Открываю окно...');
+async function pickFolder() {
+    await pickNativePath('/api/dialog/select-folder', 'pc-path', 'pc-pick-btn', 'Открываю окно...');
+    const val = $('pc-path').value.trim();
+    if (val) await loadTree(val);
 }
 
 function pickMediaFile() {
     return pickNativePath('/api/dialog/select-file', 'pc-path', 'pc-pick-file-btn', 'Открываю окно...');
 }
-
 function pickZip() {
     return pickNativePath('/api/dialog/select-zip', 'zip-path', 'zip-pick-btn', 'Открываю окно...');
 }
@@ -836,6 +848,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     initFilePicker();
     initPathOptions();
     initZipOptions();
+    initTreeControls();
+    initSettingsControls();
+    loadAppSettingsToForm();
 
     $('theme-toggle-btn').addEventListener('click', () => {
         const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
@@ -879,3 +894,445 @@ document.addEventListener('DOMContentLoaded', async () => {
         pollBrowserLogin();
     }
 });
+
+/* ========================================================================= */
+/* Дерево папок/файлов с галочками, архивом и избранным                      */
+/* ========================================================================= */
+
+const treeState = { loaded: false, rootPath: '', rootId: null, nextId: 1, nodes: {}, filter: '', truncated: false };
+
+function buildTreeIndex(node, parentId = null, depth = 0) {
+    const id = treeState.nextId++;
+    const entry = {
+        id, parentId, depth,
+        type: node.type,
+        name: node.name,
+        path: node.path,
+        size: node.size || 0,
+        fileCount: node.file_count || 0,
+        created: node.created || 0,
+        mtime: node.mtime || 0,
+        childIds: [],
+        expanded: depth < 2,
+        checked: true,
+        fav: false,
+        arc: false,
+        _c: true, _ci: false, _f: false, _fi: false, _a: false, _ai: false,
+    };
+    treeState.nodes[id] = entry;
+    (node.children || []).forEach((child) => {
+        const cid = buildTreeIndex(child, id, depth + 1);
+        entry.childIds.push(cid);
+    });
+    return id;
+}
+
+function recalcTreeNode(node) {
+    if (node.type === 'file') {
+        node._c = Boolean(node.checked);
+        node._ci = false;
+        node._f = Boolean(node.fav);
+        node._fi = false;
+        node._a = Boolean(node.arc);
+        node._ai = false;
+        return node;
+    }
+    const children = node.childIds.map((cid) => recalcTreeNode(treeState.nodes[cid]));
+    const total = children.length;
+    const cCount = children.filter((c) => c._c).length;
+    const ciCount = children.filter((c) => c._ci).length;
+    node._c = total > 0 && cCount === total && ciCount === 0;
+    node._ci = !node._c && (cCount > 0 || ciCount > 0);
+
+    const fCount = children.filter((c) => c._f).length;
+    const fiCount = children.filter((c) => c._fi).length;
+    node._f = total > 0 && fCount === total && fiCount === 0;
+    node._fi = !node._f && (fCount > 0 || fiCount > 0);
+
+    const aCount = children.filter((c) => c._a).length;
+    const aiCount = children.filter((c) => c._ai).length;
+    node._a = total > 0 && aCount === total && aiCount === 0;
+    node._ai = !node._a && (aCount > 0 || aiCount > 0);
+    return node;
+}
+
+function setSubtreeValue(id, key, value) {
+    const node = treeState.nodes[id];
+    if (!node) return;
+    if (key === 'checked') node.checked = value;
+    if (key === 'fav') node.fav = value;
+    if (key === 'arc') node.arc = value;
+    node.childIds.forEach((cid) => setSubtreeValue(cid, key, value));
+}
+
+function getSelectedTreeFiles() {
+    return Object.values(treeState.nodes).filter((n) => n.type === 'file' && n.checked);
+}
+
+function formatDateShort(ts) {
+    if (!ts) return '';
+    try {
+        return new Date(ts * 1000).toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit', year: '2-digit' }) +
+            ' ' + new Date(ts * 1000).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+    } catch (e) {
+        return '';
+    }
+}
+
+async function loadTree(path) {
+    const panel = $('tree-panel');
+    panel.hidden = false;
+    $('tree-body').innerHTML = '<div class="empty-state">Сканирование папки...</div>';
+    try {
+        const response = await fetch('/api/fs/tree', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ path, media_type: $('pc-media-type').value }),
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'Ошибка построения дерева');
+        treeState.nodes = {};
+        treeState.nextId = 1;
+        treeState.rootId = buildTreeIndex(data.root);
+        treeState.rootPath = data.root_path;
+        treeState.loaded = true;
+        treeState.filter = '';
+        $('tree-filter').value = '';
+        $('pc-path').value = data.root_path;
+        treeState.truncated = Boolean(data.truncated);
+        renderTree();
+        panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    } catch (error) {
+        $('tree-body').innerHTML = `<div class="empty-state">${escapeHtml(error.message)}</div>`;
+        treeState.loaded = false;
+    }
+}
+
+function unloadTree() {
+    treeState.loaded = false;
+    treeState.nodes = {};
+    $('tree-panel').hidden = true;
+    $('path-upload-label').textContent = 'Загрузить папку';
+}
+
+function renderTree() {
+    if (!treeState.rootId) return;
+    recalcTreeNode(treeState.nodes[treeState.rootId]);
+
+    // Сводка по выбранным файлам
+    const selected = getSelectedTreeFiles();
+    const totalSize = selected.reduce((sum, n) => sum + (n.size || 0), 0);
+    const createdDates = selected.map((n) => n.created || 0).filter(Boolean);
+    const minDate = createdDates.length ? Math.min(...createdDates) : null;
+    const maxDate = createdDates.length ? Math.max(...createdDates) : null;
+    const favCount = selected.filter((n) => n.fav).length;
+    const arcCount = selected.filter((n) => n.arc).length;
+    const dateRange = minDate
+        ? `${new Date(minDate * 1000).toLocaleDateString('ru-RU')} — ${new Date(maxDate * 1000).toLocaleDateString('ru-RU')}`
+        : '—';
+    $('tree-summary').innerHTML = `
+        <span>Выбрано файлов: <b>${selected.length}</b></span>
+        <span>Размер: <b>${formatBytes(totalSize)}</b></span>
+        <span>Созданы: <b>${dateRange}</b></span>
+        <span>В избранное: <b>${favCount}</b></span>
+        <span>В Архив: <b>${arcCount}</b></span>
+        ${treeState.truncated ? '<span class="warn">показано не всё дерево — используй фильтр</span>' : ''}`;
+
+    // Фильтр и список видимых узлов
+    const filter = treeState.filter.trim().toLowerCase();
+    const matchCache = {};
+    const matches = (id) => {
+        if (!filter) return true;
+        if (id in matchCache) return matchCache[id];
+        const node = treeState.nodes[id];
+        const result = node.name.toLowerCase().includes(filter) || node.childIds.some(matches);
+        matchCache[id] = result;
+        return result;
+    };
+    const visible = [];
+    const collect = (id) => {
+        if (!matches(id)) return;
+        visible.push(treeState.nodes[id]);
+        if (visible.length > 4000) return;
+        const node = treeState.nodes[id];
+        if (node.type === 'dir' && (node.expanded || filter)) node.childIds.forEach(collect);
+    };
+    collect(treeState.rootId);
+
+    const body = $('tree-body');
+    const scrollTop = body.scrollTop;
+    if (!visible.length) {
+        body.innerHTML = `<div class="empty-state">Ничего не найдено${filter ? ' по фильтру' : ' (в папке нет медиафайлов)'}</div>`;
+    } else {
+        body.innerHTML = visible.map((n) => {
+            const isDir = n.type === 'dir';
+            const isVideo = /\.(mp4|mov|m4v|mkv|avi|3gp|webm|mts|m2ts)$/i.test(n.name);
+            const indent = `${Math.min(n.depth, 20) * 14}px`;
+            const nameTitle = `${n.path}${isDir ? ` · файлов: ${n.fileCount}` : ''}`;
+            const cb = (cls, checked, ind, title) =>
+                `<input type="checkbox" class="${cls}" data-id="${n.id}" ${checked ? 'checked' : ''} ${ind ? 'data-ind="1"' : ''} title="${title}">`;
+            return `
+                <div class="tree-row">
+                    <div class="tree-name" style="padding-left:${indent}" title="${escapeHtml(nameTitle)}">
+                        ${isDir ? `<button type="button" class="tree-caret" data-toggle="${n.id}">${(n.expanded || filter) ? '▾' : '▸'}</button>` : '<span class="tree-caret-space"></span>'}
+                        ${cb('cb-check', n._c, n._ci, 'Загружать')}
+                        <span class="tree-icon">${icon(isDir ? 'folder' : (isVideo ? 'video' : 'photo'), 'sm')}</span>
+                        <span class="tree-name-text">${escapeHtml(n.name)}</span>
+                        ${isDir ? `<span class="tree-count">${n.fileCount}</span>` : ''}
+                    </div>
+                    ${cb('cb-fav', n._f, n._fi, 'Добавить в избранное (для папки — все вложенные)')}
+                    ${cb('cb-arc', n._a, n._ai, 'Добавить в Архив (для папки — все вложенные)')}
+                    <span class="tree-size">${formatBytes(n.size)}</span>
+                    <span class="tree-date" title="Создан: ${escapeHtml(formatDate(n.created))} · Изменён: ${escapeHtml(formatDate(n.mtime))}">${formatDateShort(n.created)}</span>
+                </div>`;
+        }).join('');
+        body.querySelectorAll('input[data-ind="1"]').forEach((el) => { el.indeterminate = true; });
+        if (visible.length >= 4000) {
+            body.insertAdjacentHTML('beforeend', '<div class="empty-state">Показаны первые 4000 строк — используй фильтр по имени</div>');
+        }
+        body.scrollTop = scrollTop;
+    }
+    $('path-upload-label').textContent = `Загрузить выбранное (${selected.length})`;
+}
+
+function initTreeControls() {
+    const body = $('tree-body');
+    body.addEventListener('click', (e) => {
+        const caret = e.target.closest('[data-toggle]');
+        if (caret) {
+            const node = treeState.nodes[Number(caret.dataset.toggle)];
+            if (node) { node.expanded = !node.expanded; renderTree(); }
+        }
+    });
+    body.addEventListener('change', (e) => {
+        const target = e.target;
+        const id = Number(target.dataset.id);
+        if (!id || !treeState.nodes[id]) return;
+        if (target.classList.contains('cb-check')) setSubtreeValue(id, 'checked', target.checked);
+        if (target.classList.contains('cb-fav')) setSubtreeValue(id, 'fav', target.checked);
+        if (target.classList.contains('cb-arc')) setSubtreeValue(id, 'arc', target.checked);
+        renderTree();
+    });
+
+    $('tree-btn').addEventListener('click', () => {
+        const path = $('pc-path').value.trim();
+        if (!path) { scanBanner('Укажите путь к папке сначала', 'warning'); return; }
+        loadTree(path);
+    });
+    $('tree-filter').addEventListener('input', (e) => { treeState.filter = e.target.value; renderTree(); });
+    $('tree-expand-all').addEventListener('click', () => {
+        Object.values(treeState.nodes).forEach((n) => { if (n.type === 'dir') n.expanded = true; });
+        renderTree();
+    });
+    $('tree-collapse-all').addEventListener('click', () => {
+        Object.values(treeState.nodes).forEach((n) => { if (n.type === 'dir') n.expanded = (n.id === treeState.rootId); });
+        renderTree();
+    });
+    $('tree-check-all').addEventListener('click', () => {
+        Object.values(treeState.nodes).forEach((n) => { n.checked = true; });
+        renderTree();
+    });
+    $('tree-uncheck-all').addEventListener('click', () => {
+        Object.values(treeState.nodes).forEach((n) => { n.checked = false; });
+        renderTree();
+    });
+    $('tree-close-btn').addEventListener('click', unloadTree);
+    $('pc-media-type').addEventListener('change', () => {
+        if (treeState.loaded) loadTree(treeState.rootPath);
+    });
+    $('pc-path').addEventListener('input', (e) => {
+        if (treeState.loaded && e.target.value.trim() !== treeState.rootPath) unloadTree();
+    });
+}
+
+/* ========================================================================= */
+/* Диалог настроек (Приложение + ShareX)                                     */
+/* ========================================================================= */
+
+let sxPollTimer = null;
+
+function switchSettingsTab(name) {
+    const appActive = name === 'app';
+    $('set-tab-app-btn').classList.toggle('active', appActive);
+    $('set-tab-sharex-btn').classList.toggle('active', !appActive);
+    $('set-panel-app').hidden = !appActive;
+    $('set-panel-sharex').hidden = appActive;
+}
+
+async function loadAppSettingsToForm() {
+    try {
+        const response = await fetch('/api/settings');
+        const data = await response.json();
+        const app = data.app || {};
+        if (app.workers) $('pc-workers').value = String(app.workers);
+        if (app.album_mode) $('pc-album-mode').value = app.album_mode;
+        if (app.media_type) $('pc-media-type').value = app.media_type;
+        if (typeof app.recursive === 'boolean') $('pc-recursive').checked = app.recursive;
+        if (typeof app.skip_uploaded === 'boolean') $('pc-skip').checked = app.skip_uploaded;
+        if (typeof app.archive === 'boolean') $('pc-archive').checked = app.archive;
+        if (typeof app.favorite === 'boolean') $('pc-favorite').checked = app.favorite;
+        $('pc-album-mode').dispatchEvent(new Event('change'));
+
+        if (app.workers) $('zip-workers').value = String(app.workers);
+        if (app.media_type) $('zip-media-type').value = app.media_type;
+        if (typeof app.archive === 'boolean') $('zip-archive').checked = app.archive;
+        if (typeof app.favorite === 'boolean') $('zip-favorite').checked = app.favorite;
+    } catch (e) { /* игнорируем при старте */ }
+}
+
+function populateSettingsForms(data) {
+    const app = data.app || {};
+    $('set-workers').value = String(app.workers || 3);
+    $('set-album-mode').value = app.album_mode || 'per_folder';
+    $('set-media-type').value = app.media_type || 'all';
+    $('set-archive').checked = Boolean(app.archive);
+    $('set-favorite').checked = Boolean(app.favorite);
+    $('set-recursive').checked = app.recursive !== false;
+    $('set-skip').checked = app.skip_uploaded !== false;
+
+    const sharex = data.sharex || {};
+    const cfg = Object.assign({}, sharex.defaults || {}, sharex.config || {});
+    $('sx-server').value = cfg.server || '';
+    $('sx-folder').value = cfg.watch_folder || '';
+    $('sx-archive').checked = cfg.archive !== false;
+    $('sx-album-from-parent').checked = cfg.album_from_parent !== false;
+    $('sx-favorite').checked = Boolean(cfg.favorite);
+    $('sx-autostart').checked = Boolean(sharex.autostart);
+    $('sx-sync-existing').checked = Boolean(cfg.sync_existing);
+    $('sx-album-name').value = cfg.album_name || '';
+    renderSharexStatus(sharex);
+}
+
+function renderSharexStatus(sharex) {
+    const box = $('sharex-status-box');
+    const running = Boolean(sharex.running);
+    const st = sharex.status || {};
+    const cfg = sharex.config || {};
+    const kind = running ? 'status status-success' : 'status status-warning';
+    const last = st.last_upload ? ` · последний: ${escapeHtml(st.last_upload.file || '')}` : '';
+    const err = st.last_error ? `<br>Ошибка: ${escapeHtml(st.last_error)}` : '';
+    box.innerHTML = `
+        <div class="${kind}" style="width:100%; margin:0;">
+            ${running ? `✅ Помощник работает (PID ${sharex.pid || '?'})` : '⏸ Помощник остановлен'}
+            ${sharex.autostart ? ' · автозагрузка Windows вкл.' : ' · автозагрузка выкл.'}<br>
+            Папка: ${escapeHtml(cfg.watch_folder || st.watch_folder || '—')}<br>
+            Загружено за сессию: ${st.uploaded_this_session || 0} · ошибок за сессию: ${st.errors_this_session || 0}${last}${err}
+        </div>`;
+}
+
+async function refreshSettingsDialog() {
+    const response = await fetch('/api/settings');
+    const data = await response.json();
+    renderSharexStatus(data.sharex || {});
+    return data;
+}
+
+function openSettingsDialog() {
+    switchSettingsTab('app');
+    refreshSettingsDialog().then(populateSettingsForms).catch(() => {});
+    if (sxPollTimer) clearInterval(sxPollTimer);
+    sxPollTimer = setInterval(() => {
+        fetch('/api/settings').then((r) => r.json()).then((data) => renderSharexStatus(data.sharex || {})).catch(() => {});
+    }, 5000);
+    if (!$('settings-dialog').open) $('settings-dialog').showModal();
+}
+
+function closeSettingsDialog() {
+    if (sxPollTimer) { clearInterval(sxPollTimer); sxPollTimer = null; }
+    if ($('settings-dialog').open) $('settings-dialog').close();
+}
+
+async function saveAppSettings() {
+    const payload = {
+        workers: parseInt($('set-workers').value, 10) || 3,
+        album_mode: $('set-album-mode').value,
+        media_type: $('set-media-type').value,
+        archive: $('set-archive').checked,
+        favorite: $('set-favorite').checked,
+        recursive: $('set-recursive').checked,
+        skip_uploaded: $('set-skip').checked,
+    };
+    const status = $('app-settings-status');
+    try {
+        const response = await fetch('/api/settings/app', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        await loadAppSettingsToForm();
+        status.textContent = 'Сохранено и применено к формам загрузки';
+        status.className = 'manual-status ok';
+        showSnackbar('Настройки приложения сохранены');
+    } catch (error) {
+        status.textContent = error.message;
+        status.className = 'manual-status err';
+    }
+}
+
+async function saveSharexSettings(resetBaseline = false) {
+    const status = $('sharex-settings-status');
+    const payload = {
+        server: $('sx-server').value.trim(),
+        watch_folder: $('sx-folder').value.trim(),
+        archive: $('sx-archive').checked,
+        album_from_parent: $('sx-album-from-parent').checked,
+        favorite: $('sx-favorite').checked,
+        album_name: $('sx-album-name').value.trim(),
+        sync_existing: resetBaseline ? false : $('sx-sync-existing').checked,
+        autostart: $('sx-autostart').checked,
+        reset_baseline: resetBaseline,
+        ensure_running: true,
+    };
+    status.textContent = 'Сохраняю...';
+    status.className = 'manual-status';
+    try {
+        const response = await fetch('/api/settings/sharex', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        renderSharexStatus(data.sharex || {});
+        status.textContent = 'Сохранено и применено помощником';
+        status.className = 'manual-status ok';
+        showSnackbar(resetBaseline ? 'Настройки сохранены: только новые с этого момента' : 'Настройки ShareX сохранены');
+    } catch (error) {
+        status.textContent = error.message;
+        status.className = 'manual-status err';
+    }
+}
+
+function initSettingsControls() {
+    $('settings-btn').addEventListener('click', openSettingsDialog);
+    $('settings-close-btn').addEventListener('click', closeSettingsDialog);
+    $('settings-dialog').addEventListener('cancel', (e) => { e.preventDefault(); closeSettingsDialog(); });
+    $('set-tab-app-btn').addEventListener('click', () => switchSettingsTab('app'));
+    $('set-tab-sharex-btn').addEventListener('click', () => switchSettingsTab('sharex'));
+    $('save-app-settings-btn').addEventListener('click', saveAppSettings);
+    $('save-sharex-settings-btn').addEventListener('click', () => saveSharexSettings(false));
+    $('sx-reset-baseline-btn').addEventListener('click', () => saveSharexSettings(true));
+    $('sharex-refresh-btn').addEventListener('click', () => refreshSettingsDialog().then(populateSettingsForms).catch(() => {}));
+    document.querySelectorAll('[data-sx-action]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+            const status = $('sharex-settings-status');
+            try {
+                const response = await fetch('/api/sharex/bridge/control', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: btn.dataset.sxAction }),
+                });
+                const data = await response.json();
+                if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+                renderSharexStatus(data.sharex || {});
+                status.textContent = `Команда «${btn.dataset.sxAction}» выполнена`;
+                status.className = 'manual-status ok';
+            } catch (error) {
+                status.textContent = error.message;
+                status.className = 'manual-status err';
+            }
+        });
+    });
+}
