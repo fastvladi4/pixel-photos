@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -118,6 +119,75 @@ class ContextLauncherHelperTests(unittest.TestCase):
             rels = sorted(rel for _fp, rel in media_items)
             self.assertIn(os.path.join("Trip", "2026-05"), rels)
             self.assertEqual(zip_files, [str(base / "pack.zip")])
+
+    def test_send_modal_multiselect_single_window_with_lan_key_and_staging(self):
+        import webbrowser
+        from urllib import request as urlrequest
+
+        requested = []
+
+        class FakeResp:
+            def __init__(self, payload):
+                self._payload = json.dumps(payload).encode("utf-8")
+                self.status = 200
+
+            def read(self):
+                return self._payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=30):
+            url = req.full_url
+            path = url.split("/", 3)[3] if url.count("/") >= 3 else url
+            path = "/" + path if not path.startswith("/") else path
+            requested.append((path, req.headers.get("X-lan-key") or req.headers.get("X-LAN-Key")))
+            if path.endswith("/api/context/prepare"):
+                # Сервер не видит пути клиентского ПК -> просит догрузить их в staging
+                return FakeResp({"draft_id": "LD1", "ready": False, "missing_paths": last_missing["paths"]})
+            if path.endswith("/expect") or path.endswith("/finalize-upload") or path.endswith("/file"):
+                return FakeResp({"success": True})
+            return FakeResp({"error": "unexpected url " + path}, )
+
+        last_missing = {"paths": []}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            appdata = Path(tmp) / "AppData"
+            media_dir = Path(tmp) / "Holiday"
+            media_dir.mkdir()
+            f1 = media_dir / "one.jpg"
+            f2 = media_dir / "two.jpg"
+            f1.write_bytes(b"img1")
+            f2.write_bytes(b"img2")
+            last_missing["paths"] = [str(media_dir)]
+
+            env = {"APPDATA": str(appdata), "PIXEL_PHOTOS_CTX_CONFIG": ""}
+            with mock.patch.dict(os.environ, env), \
+                 mock.patch("urllib.request.urlopen", side_effect=fake_urlopen), \
+                 mock.patch.object(webbrowser, "open") as open_mock:
+                client_mod.save_config({
+                    "server": "http://192.168.1.50:5000",
+                    "lan_key": "secretLAN",
+                    "workers": 4,
+                })
+                rc = client_mod.main(["send-modal", str(f1), str(f2)])
+
+            self.assertEqual(rc, 0)
+            # Окно браузера открыто РОВНО ОДИН раз и содержит ключ LAN + draft
+            self.assertEqual(open_mock.call_count, 1, f"Ожидали 1 окно браузера, открыто {open_mock.call_count}")
+            opened_url = open_mock.call_args.args[0]
+            self.assertIn("key=secretLAN", opened_url)
+            self.assertIn("draft=LD1", opened_url)
+
+            # Файлы догружены в staging черновика, ключ LAN передавался заголовком, finalize отправлен
+            paths_hit = [p for p, _k in requested]
+            self.assertIn("/api/context/draft/LD1/file", paths_hit)
+            self.assertIn("/api/context/draft/LD1/expect", paths_hit)
+            self.assertIn("/api/context/draft/LD1/finalize-upload", paths_hit)
+            self.assertTrue(all(k == "secretLAN" for _p, k in requested), f"Нет X-LAN-Key в части запросов: {requested[:5]}")
 
     def test_collect_paths_for_single_call_returns_paths(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -35,6 +35,14 @@ def is_media_file(name: str) -> bool:
 
 
 def read_config() -> dict:
+    override = os.environ.get("PIXEL_PHOTOS_CTX_CONFIG")
+    if override:
+        try:
+            p = Path(override)
+            if p.is_file():
+                return json.loads(p.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            pass
     appdata = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
     cfg_path = appdata / "PixelPhotos" / "context_menu.json"
     try:
@@ -224,7 +232,11 @@ def main(argv=None) -> int:
         return 1
 
     draft_id = info["draft_id"]
-    draft_url = f"{server}/?draft={draft_id}"
+    if key:
+        from urllib.parse import quote
+        draft_url = f"{server}/?key={quote(key, safe='')}&draft={draft_id}"
+    else:
+        draft_url = f"{server}/?draft={draft_id}"
     # Сразу открываем окно с модальным окном загрузки — не заставляем пользователя ждать передачи по LAN
     try:
         webbrowser.open(draft_url)

@@ -540,47 +540,36 @@ def main(argv=None) -> int:
             return 1
 
     if args.command == "send-modal":
-        # Используем тот же механизм, что и ПКМ лаунчер: черновик на сервере + модалка в браузере этого ПК
+        # Полностью переиспользуем проверенный лаунчер ПКМ: он сам склеивает множественный выбор
+        # Проводника (не плодит 20 вкладок), сразу открывает модалку сервера с ключом LAN (?key=...),
+        # а файлы этого ПК, которые серверу недоступны, параллельно догружает в staging черновика.
         script_dir = Path(__file__).resolve().parent
-        repo_root = script_dir.parents[1] if (script_dir.parent.name == "integrations") else None
+        repo_root = script_dir.parents[1] if script_dir.parent.name == "integrations" else None
+        launcher_candidates = [
+            script_dir / "context_menu_launcher.py",
+            app_dir() / "context_menu_launcher.py",
+            (repo_root / "integrations" / "windows" / "context_menu_launcher.py") if repo_root else None,
+        ]
+        launcher_path = next((p for p in launcher_candidates if p and p.is_file()), None)
+        if launcher_path is None:
+            log("Не найден context_menu_launcher.py рядом с клиентом")
+            print("Ошибка: рядом с клиентом не найден context_menu_launcher.py — скачайте установщик заново.")
+            return 1
         try:
-            resp = api_json(cfg, "POST", "/api/context/prepare", {"paths": args.paths}, timeout=30)
-            did = resp["draft_id"]
-            webbrowser.open(f"{cfg['server'].rstrip('/')}/?draft={did}")
-            # Для LAN-сервера пути этого ПК серверу не видны — передаём их в черновик
             import importlib.util
-            launcher_candidates = [
-                script_dir / "context_menu_launcher.py",
-                (repo_root / "integrations" / "windows" / "context_menu_launcher.py") if repo_root else None,
-                app_dir() / "context_menu_launcher.py",
-            ]
-            launcher_path = next((p for p in launcher_candidates if p and p.is_file()), None)
-            if launcher_path is None:
-                log("Не найден context_menu_launcher.py рядом с клиентом")
-                return 1
-            spec = importlib.util.spec_from_file_location("ctx_launcher", str(launcher_path))
+            lan_cfg_file = app_dir() / "lan_context_config.json"
+            tmp_cfg = lan_cfg_file.with_suffix(".tmp")
+            tmp_cfg.write_text(
+                json.dumps({"server_url": cfg["server"].rstrip("/"), "lan_key": cfg.get("lan_key") or ""}),
+                encoding="utf-8",
+            )
+            os.replace(tmp_cfg, lan_cfg_file)
+            os.environ["PIXEL_PHOTOS_CTX_CONFIG"] = str(lan_cfg_file)
+
+            spec = importlib.util.spec_from_file_location("ctx_launcher_client", str(launcher_path))
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
-            missing = resp.get("missing_paths") or []
-            if missing:
-                media_items, zip_files = mod.expand_missing_paths(missing)
-                api_json(cfg, "POST", f"/api/context/draft/{did}/expect", {"count": len(media_items) + len(zip_files)}, timeout=15)
-                futs = []
-                with ThreadPoolExecutor(max_workers=4) as pool:
-                    for fp, rel in media_items:
-                        futs.append(pool.submit(mod.multipart_post, cfg["server"], f"/api/context/draft/{did}/file",
-                                               {"rel_dir": rel, "last_modified": str(int(os.path.getmtime(fp) * 1000))},
-                                               os.path.basename(fp), fp, cfg.get("lan_key") or ""))
-                    for zp in zip_files:
-                        futs.append(pool.submit(mod.multipart_post, cfg["server"], f"/api/context/draft/{did}/zip",
-                                               {}, os.path.basename(zp), zp, cfg.get("lan_key") or ""))
-                for fut in futs:
-                    try:
-                        fut.result()
-                    except Exception as exc:  # noqa: BLE001
-                        log(f"Ошибка загрузки файла в черновик: {exc}")
-                api_json(cfg, "POST", f"/api/context/draft/{did}/finalize-upload", {}, timeout=15)
-            return 0
+            return int(mod.main(list(args.paths)) or 0)
         except Exception as exc:  # noqa: BLE001
             log(f"Ошибка send-modal: {exc}")
             return 1
