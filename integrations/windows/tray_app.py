@@ -82,7 +82,7 @@ class TraySupervisor:
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             exe = sys.executable
             if exe.lower().endswith("pythonw.exe"):
-                candidate = exe[:-11] + "python.exe"
+                candidate = str(Path(exe).with_name("python.exe"))
                 if Path(candidate).is_file():
                     exe = candidate
             proc = subprocess.Popen(
