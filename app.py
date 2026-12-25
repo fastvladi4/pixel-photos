@@ -222,8 +222,8 @@ def _safe_original_name(raw_name: str) -> str:
     return name[:255]
 
 
-def _save_uploaded_file(file_storage) -> str:
-    original_name = _safe_original_name(file_storage.filename)
+def _save_uploaded_file(file_storage, preferred_name: str = None) -> str:
+    original_name = _safe_original_name(preferred_name or file_storage.filename)
     temp_dir = tempfile.mkdtemp(prefix="gp_upload_")
     temp_path = os.path.join(temp_dir, original_name)
     file_storage.save(temp_path)
@@ -241,10 +241,11 @@ def upload_single():
         file_storage = request.files["file"]
         if not file_storage.filename:
             return jsonify({"error": "Файл не выбран"}), 400
-        if not is_supported_media(file_storage.filename):
+        preferred_name = (request.form.get("original_name") or "").strip() or file_storage.filename
+        if not is_supported_media(preferred_name):
             return jsonify({"error": "Неподдерживаемый тип файла"}), 400
 
-        temp_path = _save_uploaded_file(file_storage)
+        temp_path = _save_uploaded_file(file_storage, preferred_name)
         # Сохраняем исходную дату изменения файла (drag & drop): иначе gpmc возьмёт
         # время создания временного файла, и фото получит дату «сейчас».
         last_modified = request.form.get("last_modified")
@@ -506,6 +507,51 @@ def sharex_custom_uploader():
         json.dumps(config, ensure_ascii=False, indent=2),
         mimetype="application/json",
         headers={"Content-Disposition": "attachment; filename=Pixel-Photos.sxcu"},
+    )
+
+
+@app.route("/api/sharex/bridge.py", methods=["GET"])
+def sharex_bridge_script():
+    """Исходный код фонового помощника sharex_bridge.py (stdlib only) для скачивания."""
+    script_path = BASE_DIR / "integrations" / "sharex" / "sharex_bridge.py"
+    return Response(
+        script_path.read_text(encoding="utf-8"),
+        mimetype="text/x-python; charset=utf-8",
+        headers={"Content-Disposition": "attachment; filename=sharex_bridge.py"},
+    )
+
+
+@app.route("/api/sharex/install-bridge.bat", methods=["GET"])
+def sharex_install_bridge_bat():
+    """Самодостаточный .bat (ASCII): скачивает помощник с сервера и ставит его в фон/автозагрузку."""
+    server = (request.args.get("server") or request.url_root.rstrip("/")).strip()
+    server = "".join(ch for ch in server if ch not in '"&|^<>%\r\n').rstrip("/")
+    bat = f"""@echo off
+chcp 65001 > nul
+setlocal
+set "SERVER_URL={server}"
+set "APP_DIR=%APPDATA%\\PixelPhotos"
+if not exist "%APP_DIR%" mkdir "%APP_DIR%"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Invoke-WebRequest -Uri '%SERVER_URL%/api/sharex/bridge.py' -OutFile '%APP_DIR%\\sharex_bridge.py' -UseBasicParsing"
+if errorlevel 1 (
+    echo Failed to download bridge from %SERVER_URL%. Check server and network.
+    pause
+    exit /b 1
+)
+set "PYCMD=python"
+where pythonw.exe >nul 2>nul && set "PYCMD=pythonw"
+"%PYCMD%" "%APP_DIR%\\sharex_bridge.py" install --server "%SERVER_URL%" --yes %*
+timeout /t 3 /nobreak >nul
+echo.
+echo Pixel Photos ShareX Auto-Bridge installed and started.
+echo ShareX hotkeys were NOT changed. New screenshots will be uploaded automatically.
+echo.
+pause
+"""
+    return Response(
+        bat,
+        mimetype="application/x-bat; charset=ascii",
+        headers={"Content-Disposition": "attachment; filename=PixelPhotos-ShareX-Auto-Install.bat"},
     )
 
 

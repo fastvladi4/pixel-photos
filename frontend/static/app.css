@@ -405,6 +405,8 @@ a { color: var(--md-primary); }
 }
 .sharex-card summary::-webkit-details-marker { display: none; }
 .sharex-body { margin-top: 14px; }
+.sharex-body h3 { font-size: 14px; margin: 0 0 6px; color: var(--md-on-surface); }
+.sharex-body .field-hint { margin-bottom: 10px; }
 .sharex-body code { background: var(--md-surface-container); padding: 1px 5px; border-radius: 4px; }
 .input-icon { position: absolute; left: 14px; color: var(--md-on-surface-variant); pointer-events: none; }
 .input {

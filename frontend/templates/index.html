@@ -299,18 +299,25 @@
             <!-- ShareX -->
             <details class="card sharex-card">
                 <summary>
-                    <span>ShareX — загрузка скриншотов прямо в Google Photos</span>
-                    <span class="chip">.sxcu</span>
+                    <span>ShareX — автозагрузка скриншотов в Google Photos</span>
+                    <span class="chip">2 способа</span>
                 </summary>
                 <div class="sharex-body">
+                    <h3>Способ 1 — обычные горячие клавиши (рекомендуется)</h3>
+                    <p class="field-hint">Горячие клавиши и настройки ShareX <b>не меняются</b>: скриншоты сохраняются, копируются и уходят на твои привычные хостинги как раньше. Фоновый помощник следит за папкой скриншотов ShareX и дополнительно отправляет <b>новые</b> скриншоты в Google Photos. Запускается в фоне и стартует вместе с Windows.</p>
+                    <div class="actions">
+                        <a class="btn filled" href="/api/sharex/install-bridge.bat" download="PixelPhotos-ShareX-Auto-Install.bat">Скачать установщик авто-загрузки (.bat)</a>
+                        <span class="field-hint">Скачай и запусти этот .bat на ПК, где стоит ShareX. Старые скриншоты не трогает — загружает только новые. Помощник на чистом Python, ставится в %APPDATA%\\PixelPhotos.</span>
+                    </div>
+
+                    <h3 style="margin-top: 20px;">Способ 2 — Custom Uploader в ShareX (.sxcu)</h3>
                     <ol class="manual-steps">
-                        <li>Нажмите «Скачать .sxcu» и запустите скачанный файл — ShareX предложит импортировать Custom Uploader. Подтвердите.</li>
-                        <li>В ShareX: <b>Destinations → Image uploader / File uploader → Custom uploader</b>, в списке Custom uploader выберите <b>Pixel Photos</b> (или настройте конкретную горячую клавишу в Hotkey settings).</li>
-                        <li>Альтернатива для автоматической установки без кликов: запустите <code>integrations/sharex/install_sharex.bat</code> из папки проекта.</li>
+                        <li>Нажмите «Скачать .sxcu» и запустите скачанный файл — ShareX предложит импортировать Custom Uploader.</li>
+                        <li>Выберите Pixel Photos в Destinations → Custom uploader (или только в настройках конкретной горячей клавиши). Этот режим заменяет загрузчик у выбранного назначения и копирует ссылку в буфер.</li>
                     </ol>
                     <div class="actions">
                         <a class="btn tonal" href="/api/sharex/custom-uploader.sxcu" download="Pixel-Photos.sxcu">Скачать .sxcu</a>
-                        <span class="field-hint">Ссылка <code>photos.google.com/photo/...</code> копируется в буфер и открывается в вашем аккаунте (не публичная ссылка). Сервер должен быть доступен с ПК, где стоит ShareX.</span>
+                        <span class="field-hint">Ссылки вида photos.google.com/photo/... открываются в твоём аккаунте (не публичные). Сервер должен быть доступен с ПК, где стоит ShareX.</span>
                     </div>
                 </div>
             </details>

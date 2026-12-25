@@ -129,49 +129,68 @@ python app.py
 
 ## Интеграция с ShareX
 
-Интеграция использует штатный механизм ShareX **Custom Uploader** (`.sxcu`): скриншоты или файлы
-уходят в ваш Google Photos в оригинальном качестве без расхода места, а в буфер копируется ссылка
-`https://photos.google.com/photo/...`. Ссылка открывается в вашем аккаунте (не публичная ссылка).
+### Как устроено внутри ShareX (кратко)
 
-### Способ 1 — через браузер (для любой машины)
+Обычная горячая клавиша ShareX делает цепочку действий: **захват → действия после захвата**
+(буфер обмена, `SaveImageToFile` — сохранение в папку `Documents\ShareX\Screenshots\ГГГГ-ММ\`) →
+**загрузка на выбранный хостинг** (Imgur, Dropbox и т.д.).
 
-1. Откройте веб-приложение на том ПК, где стоит ShareX (можно открыть по сети: `http://IP-сервера:5000`).
-2. Внизу страницы раскройте карточку **«ShareX»** и нажмите **«Скачать .sxcu»**. Конфиг скачается уже
-   с правильным адресом сервера (`RequestURL`).
-3. Запустите скачанный файл `Pixel-Photos.sxcu` — ShareX предложит импортировать Custom Uploader,
-   нажмите «Да».
-4. В ShareX: **Destinations → Image uploader** (и/или **File uploader**) → выберите **Custom uploader**.
-   В списке Custom uploader выберите **Pixel Photos**.
-5. Теперь скриншоты по горячим клавишам будут уходить в Google Photos.
+Custom Uploader — это **замена этапа загрузки на хостинг**. Если выбрать его как Image uploader
+для обычного хоткея, скриншот пойдёт в Pixel Photos вместо Imgur, а не вместе с ним. Поэтому есть
+два разных сценария: **добавить Google Photos параллельно** (рекомендуется, твои горячие клавиши не меняются)
+или **сделать Pixel Photos одним из загрузчиков ShareX**.
 
-### Способ 2 — автоматический установщик (Windows)
+### Способ 1 — авто-загрузка новых скриншотов параллельно (Auto-Bridge, рекомендуется)
 
-Из папки `integrations/sharex/`:
+Фоновый помощник `integrations/sharex/sharex_bridge.py` на чистом стандартном Python (без внешних
+библиотек) раз в 3 секунды проверяет папку скриншотов ShareX (включая подпапки `ГГГГ-ММ`), находит
+новые файлы, ждёт пока они допишутся и отправляет на сервер Pixel Photos по HTTP `/api/upload`.
+**Горячие клавиши и настройки ShareX не меняются вообще** — скриншоты продолжают идти на твои
+привычные хостинги и параллельно попадают в Google Photos в оригинальном качестве без расхода места.
 
-- Двойной клик по **`install_sharex.bat`** — спросит адрес сервера (Enter = `http://127.0.0.1:5000`),
-  сделает резервную копию `UploadersConfig.json`, добавит Custom Uploader в ShareX и перезапустит его.
-- Из командной строки:
-
+**Установка (два варианта):**
+- **Из веб-интерфейса:** внизу страницы раскрой **«ShareX»** → **«Скачать установщик авто-загрузки (.bat)»**
+  и запусти этот `.bat` на ПК, где стоит ShareX. Он сам скачает помощника с сервера, пропишет сервер,
+  добавит в автозагрузку Windows и запустит в фоне. Удобно, если сервер на другой машине.
+- **Из папки проекта:** выполни
   ```bat
-  rem Установка на локальный сервер
-  integrations\sharex\install_sharex.bat --yes
-
-  rem Если сервер на другой машине в сети
-  integrations\sharex\install_sharex.bat --server http://192.168.1.50:5000 --album "ShareX" --yes
-
-  rem Добавлять скриншоты в архив / избранное
-  integrations\sharex\install_sharex.bat --archive --favorite --yes
-
-  rem Удалить интеграцию из ShareX
-  integrations\sharex\install_sharex.bat --uninstall --yes
+  python integrations\sharex\sharex_bridge.py install --yes
   ```
 
-Установщик не меняет ваши загрузчики Imgur/Dropbox по умолчанию — он только добавляет `Pixel Photos`
-в список Custom uploader. Бэкапы `UploadersConfig.json` сохраняются рядом (`UploadersConfig.json.bak-pixel-photos-*`).
+Полезные параметры установки:
+```bat
+rem С альбомом, архивом или указанием сервера вручную:
+python integrations\sharex\sharex_bridge.py install --server http://192.168.1.50:5000 --album "ShareX" --archive --yes
 
-> **Если сервер и ShareX на разных ПК:** на ПК с сервером запустите приложение с доступом из сети:
-> `set GP_HOST=0.0.0.0 && python app.py` (или задайте `GP_HOST=0.0.0.0` в системных переменных перед запуском
-> `start.bat`) и разрешите порт 5000 в брандмауэре Windows. Делайте это только в доверенной локальной сети.
+rem Включая уже существующие скриншоты в папке (по умолчанию заливает ТОЛЬКО новые после включения):
+python integrations\sharex\sharex_bridge.py install --sync-existing --yes
+
+rem Проверить статус / остановить / удалить (настройки ShareX не трогает):
+python %APPDATA%\PixelPhotos\sharex_bridge.py status
+python %APPDATA%\PixelPhotos\sharex_bridge.py stop
+python %APPDATA%\PixelPhotos\sharex_bridge.py uninstall
+```
+
+Где лежат файлы помощника: конфиг и лог — `%APPDATA%\PixelPhotos\sharex_bridge.json` и `sharex_bridge.log`,
+ярлык автозагрузки — `Startup\PixelPhotosShareXBridge.lnk`. Помощник сам дедуплицирует по mtime/размеру
+и хранит историю; сервер дополнительно проверяет дубликаты по SHA-1 в Google Photos.
+
+### Способ 2 — Custom Uploader в ShareX (.sxcu)
+
+Для случая, когда хочешь явно выбрать Pixel Photos как загрузчик в ShareX и получать ссылку в буфер:
+
+- **Из веб-интерфейса:** карточка **«ShareX»** → **«Скачать .sxcu»** → запустить файл → подтвердить импорт
+  в ShareX. Конфиг скачивается с адресом того сервера, который открыт в браузере.
+- **Автоматически в конфиг ShareX:** `integrations\sharex\install_sharex.bat` (с бэкапом `UploadersConfig.json`
+  и перезапуском ShareX; `--uninstall` для удаления).
+
+После этого: **Destinations → Image uploader** (и/или **File uploader**) → выбрать **Custom uploader** →
+в списке Custom uploader выбрать **Pixel Photos**. Ссылка `https://photos.google.com/photo/...` копируется
+в буфер и открывается в твоём аккаунте (не публичная ссылка).
+
+> **Если сервер и ShareX на разных ПК:** на ПК с сервером запусти приложение с доступом из сети:
+> `set GP_HOST=0.0.0.0 && python app.py` и разреши порт 5000 в брандмауэре Windows — только в доверенной
+> локальной сети. Для Auto-Bridge передай `--server http://IP-сервера:5000`.
 
 ---
 
@@ -215,11 +234,11 @@ venv\Scripts\python.exe -m unittest discover -s tests -v
 │   ├── templates/index.html     # Material Design 3 разметка
 │   └── static/app.css, app.js   # собственная тема и логика
 ├── tools/                       # запасные способы добычи auth_data (телефон/эмулятор)
-├── integrations/sharex/         # ShareX: Pixel Photos.sxcu + install_sharex.bat/.py
+├── integrations/sharex/         # ShareX: sharex_bridge.py (авто), install_sharex, .sxcu
 ├── docs/
 │   ├── AUTH_DATA_CAPTURE.md     # запасные способы (если браузер не подошёл)
 │   └── screenshots/             # скриншоты для README
-├── tests/                       # unittest: 34 теста
+├── tests/                       # unittest: 37 тестов
 ├── data/                        # auth_data.txt, tokens.json, history.db (не коммитить)
 ├── logs/                        # app.log, failed_skipped_files.log (не коммитить)
 ├── requirements.txt
