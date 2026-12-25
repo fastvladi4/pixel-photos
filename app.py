@@ -22,12 +22,16 @@ from datetime import datetime
 from pathlib import Path
 from typing import List
 
-from flask import Flask, Response, jsonify, redirect, render_template, request
+from flask import Flask, Response, jsonify, redirect, render_template, request, send_file
 from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 
 from backend.core.app_settings import load_settings, save_settings
 from backend.core.auth_manager import AuthManager
 from backend.core.browser_login import BrowserLoginManager
+from backend.core.context_drafts import ContextDraftManager
+from backend.core.ingest import IngestManager
+from backend.core.server_control import SystemIntegration, get_lan_ipv4s, make_qr_svg
+from backend.core import updater
 from backend.core.google_auth import (
     GoogleAuthError,
     normalize_oauth_token,
@@ -56,6 +60,7 @@ SETTINGS_PATH = str(DATA_DIR / "app_settings.json")
 APP_PORT = int(os.environ.get("GP_PORT", "5000"))
 DATA_DIR.mkdir(exist_ok=True)
 LOGS_DIR.mkdir(exist_ok=True)
+_SERVER_STARTED_AT = time.time()
 
 logging.basicConfig(
     level=logging.INFO,
@@ -92,10 +97,151 @@ uploader: GooglePhotosUploader = None
 ledger: Ledger = None
 jobs: JobManager = None
 browser_login: BrowserLoginManager = None
+ingest_manager: IngestManager = None
+draft_manager: ContextDraftManager = None
+sys_integration: SystemIntegration = None
+
+_SETTINGS_CACHE = {"mtime": None, "data": None}
+_SETTINGS_CACHE_LOCK = threading.Lock()
+
+
+def _get_cached_app_settings() -> dict:
+    with _SETTINGS_CACHE_LOCK:
+        try:
+            mt = os.path.getmtime(SETTINGS_PATH)
+        except OSError:
+            mt = None
+        if mt is not None and _SETTINGS_CACHE["mtime"] == mt and _SETTINGS_CACHE["data"] is not None:
+            return _SETTINGS_CACHE["data"]
+        data = load_settings(SETTINGS_PATH)
+        _SETTINGS_CACHE["mtime"] = mt
+        _SETTINGS_CACHE["data"] = data
+        return data
+
+
+@app.before_request
+def _lan_key_guard():
+    """Опциональная защита LAN-ключом: локальный доступ (127.0.0.1) всегда свободен."""
+    if request.path.startswith("/static/"):
+        return None
+    settings = _get_cached_app_settings()
+    lan_key = (settings.get("lan_key") or "").strip()
+    if not lan_key:
+        return None
+    remote = (request.remote_addr or "").split("%")[0]
+    if remote in ("127.0.0.1", "::1", "localhost"):
+        return None
+    provided = request.headers.get("X-LAN-Key") or request.args.get("key") or ""
+    if provided == lan_key:
+        return None
+    if request.path in ("/", "/favicon.ico"):
+        return None  # HTML страница загрузится и покажет форму ввода ключа
+    return jsonify({"error": "Требуется ключ доступа локальной сети (LAN key)", "code": "lan_key_required"}), 401
+
+
+def get_ingest_manager() -> IngestManager:
+    global ingest_manager
+    if ingest_manager is None or ingest_manager.jobs is not jobs:
+        ingest_manager = IngestManager(jobs, is_supported_media)
+    return ingest_manager
+
+
+def _tree_node_for_path(path: str, media_type: str = "all"):
+    """Строит узел дерева для папки или одиночного файла на диске сервера."""
+    if os.path.isdir(path):
+        name = os.path.basename(path.rstrip("\\/")) or path
+        return _build_tree_node(path, name, [20000], media_type)
+    if os.path.isfile(path):
+        ext = os.path.splitext(path)[1].lower()
+        if not _ext_allowed(ext, media_type):
+            return None
+        st = os.stat(path)
+        return {
+            "type": "file", "name": os.path.basename(path), "path": path,
+            "size": int(st.st_size), "file_count": 1,
+            "created": float(st.st_mtime), "mtime": float(st.st_mtime), "children": [],
+        }
+    return None
+
+
+def _take_workspaces_dirs(wids: list) -> list:
+    dirs = []
+    with ZIP_WS_LOCK:
+        for wid in wids:
+            d = ZIP_WORKSPACES.pop(str(wid), None)
+            if d and d not in dirs:
+                dirs.append(d)
+    return dirs
+
+
+def _cleanup_workspaces_now(wids: list) -> None:
+    for d in _take_workspaces_dirs(wids):
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _zip_prepare_root(zip_path: str) -> dict:
+    result = _create_zip_workspace(zip_path, "all")
+    return result
+
+
+def get_draft_manager() -> ContextDraftManager:
+    global draft_manager
+    if draft_manager is None or draft_manager.jobs is not jobs:
+        draft_manager = ContextDraftManager(
+            jobs=jobs,
+            tree_node_fn=lambda p: _tree_node_for_path(p, "all"),
+            is_media_fn=is_supported_media,
+            zip_prepare_fn=_zip_prepare_root,
+            take_workspaces_fn=_take_workspaces_dirs,
+            cleanup_workspaces_fn=_cleanup_workspaces_now,
+        )
+    return draft_manager
+
+
+def get_sys_integration() -> SystemIntegration:
+    global sys_integration
+    if sys_integration is None:
+        sys_integration = SystemIntegration(BASE_DIR)
+    return sys_integration
+
+
+def _has_active_jobs() -> int:
+    if not jobs:
+        return 0
+    try:
+        return sum(1 for j in jobs.list_jobs() if j.get("status") in ("running", "queued"))
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+_PENDING_WORKER_STARTED = False
+
+
+def _start_pending_update_worker() -> None:
+    global _PENDING_WORKER_STARTED
+    if _PENDING_WORKER_STARTED:
+        return
+    _PENDING_WORKER_STARTED = True
+
+    def _loop():
+        while True:
+            try:
+                time.sleep(5.0)
+                pend = updater._read_pending(BASE_DIR)
+                if pend and _has_active_jobs() == 0:
+                    updater.clear_pending(BASE_DIR)
+                    logger.info("Выполняю отложенное обновление из Git...")
+                    res = updater.apply_update(BASE_DIR, install_deps=True, stash_local=bool(pend.get("stash_local")))
+                    logger.info("Отложенное обновление завершено: %s", res.get("message"))
+                    updater.schedule_restart(BASE_DIR, port=APP_PORT, delay=1.5)
+            except Exception:  # noqa: BLE001
+                logger.exception("Ошибка отложенного обновления")
+
+    threading.Thread(target=_loop, name="pending-update-worker", daemon=True).start()
 
 
 def init_services() -> bool:
-    global auth_manager, uploader, ledger, jobs, browser_login
+    global auth_manager, uploader, ledger, jobs, browser_login, ingest_manager, draft_manager
     try:
         auth_manager = AuthManager(
             token_file=str(DATA_DIR / "tokens.json"),
@@ -106,6 +252,16 @@ def init_services() -> bool:
         ledger = Ledger(str(DATA_DIR / "history.db"))
         jobs = JobManager(uploader, ledger)
         browser_login = BrowserLoginManager(auth_manager)
+        ingest_manager = IngestManager(jobs, is_supported_media)
+        draft_manager = ContextDraftManager(
+            jobs=jobs,
+            tree_node_fn=lambda p: _tree_node_for_path(p, "all"),
+            is_media_fn=is_supported_media,
+            zip_prepare_fn=_zip_prepare_root,
+            take_workspaces_fn=_take_workspaces_dirs,
+            cleanup_workspaces_fn=_cleanup_workspaces_now,
+        )
+        _start_pending_update_worker()
         logger.info("Сервисы инициализированы")
         return True
     except Exception as exc:  # noqa: BLE001
@@ -1021,20 +1177,15 @@ def fs_tree():
         if not raw_path:
             return jsonify({"error": "Укажите путь к папке"}), 400
         abs_path = os.path.abspath(raw_path)
+        media_type = data.get("media_type") or "all"
+        if media_type not in ("all", "image", "video"):
+            media_type = "all"
         if os.path.isfile(abs_path):
             if zipfile.is_zipfile(abs_path) or abs_path.lower().endswith(".zip"):
                 return jsonify({"error": "Для ZIP используйте /api/zip/prepare"}), 400
-            media_type = data.get("media_type") or "all"
-            ext = os.path.splitext(abs_path)[1].lower()
-            if not _ext_allowed(ext, media_type):
+            root = _tree_node_for_path(abs_path, media_type)
+            if not root:
                 return jsonify({"error": f"Файл не подходит под выбранный тип медиа: {abs_path}"}), 400
-            st = os.stat(abs_path)
-            name = os.path.basename(abs_path)
-            root = {
-                "type": "file", "name": name, "path": abs_path,
-                "size": int(st.st_size), "file_count": 1,
-                "created": float(st.st_mtime), "mtime": float(st.st_mtime), "children": [],
-            }
             return jsonify({"success": True, "root": root, "truncated": False, "root_path": abs_path})
         if not os.path.isdir(abs_path):
             return jsonify({"error": f"Папка не найдена: {abs_path}"}), 400
@@ -1059,14 +1210,532 @@ def history():
     return jsonify({"stats": ledger.stats(), "recent": ledger.recent(100)})
 
 
+# ---------------------------------------------------------------------------
+# Самообновление Git, перезапуск, системный трей/автозагрузка, ПКМ и LAN
+# ---------------------------------------------------------------------------
+
+def _is_tray_supervisor_running() -> bool:
+    marker = DATA_DIR / "supervisor.json"
+    try:
+        if not marker.exists() or time.time() - marker.stat().st_mtime > 25:
+            return False
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        pid = int(data.get("pid") or 0)
+        return bool(pid and pid != os.getpid() and updater._pid_alive(pid))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _lan_urls(port: int) -> list:
+    urls = [f"http://127.0.0.1:{port}"]
+    for ip in get_lan_ipv4s():
+        urls.append(f"http://{ip}:{port}")
+    return urls
+
+
+@app.route("/api/update/ping", methods=["GET"])
+def update_ping():
+    return jsonify({"ok": True, "pid": os.getpid(), "started_at": _SERVER_STARTED_AT, "uptime": round(time.time() - _SERVER_STARTED_AT, 2)})
+
+
+@app.route("/api/update/status", methods=["GET", "POST"])
+def update_status():
+    fetch = request.args.get("fetch") == "1"
+    if request.method == "POST":
+        data = request.get_json(force=True, silent=True) or {}
+        fetch = bool(data.get("fetch", True))
+    st = updater.get_status(BASE_DIR, fetch=fetch)
+    st["active_jobs"] = _has_active_jobs()
+    st["supervised"] = _is_tray_supervisor_running() or os.environ.get("GP_SUPERVISED") == "1"
+    return jsonify({"success": True, "update": st})
+
+
+@app.route("/api/update/apply", methods=["POST"])
+def update_apply():
+    data = request.get_json(force=True, silent=True) or {}
+    force = bool(data.get("force", False))
+    defer = bool(data.get("defer", False))
+    do_restart = bool(data.get("restart", True))
+    install_deps = bool(data.get("install_deps", True))
+    stash_local = bool(data.get("stash_local", False))
+
+    active = _has_active_jobs()
+    if active and not force:
+        if defer:
+            updater.set_pending(BASE_DIR, {"stash_local": stash_local, "install_deps": install_deps})
+            return jsonify({"success": True, "deferred": True, "message": "Обновление запланировано: выполнится сразу после завершения текущих загрузок и сервер перезапустится."})
+        return jsonify({
+            "error": f"Сейчас идёт загрузка файлов (активных заданий: {active}). Можно дождаться завершения и поставить обновление в план.",
+            "code": "jobs_running",
+            "active_jobs": active,
+        }), 409
+
+    try:
+        res = updater.apply_update(BASE_DIR, install_deps=install_deps, stash_local=stash_local)
+        updater.clear_pending(BASE_DIR)
+        restarted = None
+        if do_restart and (res.get("updated") or res.get("up_to_date")) and not res.get("deps_error"):
+            restarted = updater.schedule_restart(BASE_DIR, port=APP_PORT, delay=1.4)
+        elif do_restart and not res.get("updated") and data.get("restart_even_if_clean"):
+            restarted = updater.schedule_restart(BASE_DIR, port=APP_PORT, delay=1.4)
+        msg = res.get("message") or ("Обновлено и перезапускаю..." if res.get("updated") else "Уже актуальная версия.")
+        if res.get("deps_error"):
+            msg += " | Внимание: зависимости не обновились автоматически — перезапуск отменён, проверьте pip."
+        return jsonify({"success": True, "message": msg, **res, "restart": restarted})
+    except updater.UpdateError as exc:
+        return jsonify({"error": str(exc), "code": exc.code}), 400
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Ошибка обновления")
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/system/restart", methods=["POST"])
+def system_restart():
+    data = request.get_json(force=True, silent=True) or {}
+    if _has_active_jobs() and not data.get("force"):
+        return jsonify({"error": "Идёт загрузка — перезапуск отложен не будет. Дождитесь завершения.", "code": "jobs_running"}), 409
+    return jsonify({"success": True, "restart": updater.schedule_restart(BASE_DIR, port=APP_PORT, delay=1.2)})
+
+
+def _system_state() -> dict:
+    si = get_sys_integration()
+    ctx_cfg = si.read_context_config()
+    settings = _get_cached_app_settings()
+    host = request.host.split(":")[0] if request.host else "127.0.0.1"
+    port = APP_PORT
+    lan_ips = get_lan_ipv4s()
+    server_urls = [f"http://{ip}:{port}" for ip in lan_ips]
+    ctx_server = ctx_cfg.get("server_url") or f"http://{host}:{port}"
+    return {
+        "autostart": si.is_autostart_enabled(),
+        "context_menu": si.is_context_menu_enabled(),
+        "context_server_url": ctx_server,
+        "tray_running": _is_tray_supervisor_running(),
+        "supervised": os.environ.get("GP_SUPERVISED") == "1",
+        "bind_host": "0.0.0.0" if settings.get("lan_access") else os.environ.get("GP_HOST", "127.0.0.1"),
+        "port": port,
+        "lan_ips": lan_ips,
+        "lan_urls": server_urls,
+        "lan_access": bool(settings.get("lan_access")),
+        "lan_key_set": bool(settings.get("lan_key")),
+        "lan_key": settings.get("lan_key") or "",
+        "current_url": f"http://{host}:{port}",
+    }
+
+
+@app.route("/api/system/status", methods=["GET"])
+def system_status():
+    state = _system_state()
+    state["git"] = updater.get_status(BASE_DIR, fetch=False)
+    return jsonify({"success": True, "system": state})
+
+
+@app.route("/api/system/autostart", methods=["POST"])
+def system_autostart():
+    data = request.get_json(force=True, silent=True) or {}
+    enabled = bool(data.get("enabled"))
+    try:
+        get_sys_integration().set_autostart(enabled)
+        return jsonify({"success": True, "system": _system_state()})
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": str(exc)}), 400
+
+
+@app.route("/api/system/context-menu", methods=["POST"])
+def system_context_menu():
+    data = request.get_json(force=True, silent=True) or {}
+    enabled = bool(data.get("enabled"))
+    try:
+        get_sys_integration().set_context_menu(
+            enabled,
+            server_url=(data.get("server_url") or "").strip(),
+            lan_key=data.get("lan_key") if "lan_key" in data else None,
+        )
+        return jsonify({"success": True, "system": _system_state()})
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": str(exc)}), 400
+
+
+@app.route("/api/system/context-config", methods=["POST"])
+def system_context_config():
+    """Меняет сервер/ключ для уже установленного пункта ПКМ без перезаписи реестра."""
+    data = request.get_json(force=True, silent=True) or {}
+    si = get_sys_integration()
+    try:
+        existing = si.read_context_config()
+        server = (data.get("server_url") or existing.get("server_url") or f"http://127.0.0.1:{APP_PORT}").strip()
+        if not (server.startswith("http://") or server.startswith("https://")):
+            raise ValueError("Адрес сервера должен начинаться с http:// или https://")
+        key = data.get("lan_key") if "lan_key" in data else existing.get("lan_key", "")
+        si.write_context_config(server, key or "")
+        return jsonify({"success": True, "system": _system_state()})
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": str(exc)}), 400
+
+
+@app.route("/api/system/tray/start", methods=["POST"])
+def system_tray_start():
+    """Запускает фоновый трей-процесс (pythonw, без CMD), который перехватывает управление сервером."""
+    data = request.get_json(force=True, silent=True) or {}
+    takeover = bool(data.get("takeover", True))
+    script = get_sys_integration().tray_script()
+    if not script.is_file():
+        return jsonify({"error": f"Файл трей-приложения не найден: {script}"}), 400
+    try:
+        from backend.core.server_control import get_pythonw
+        import subprocess as sp
+        args = [get_pythonw(), str(script)]
+        if takeover:
+            args.append("--takeover")
+        creationflags = getattr(sp, "CREATE_NO_WINDOW", 0) | getattr(sp, "DETACHED_PROCESS", 0) | getattr(sp, "CREATE_NEW_PROCESS_GROUP", 0)
+        sp.Popen(args, cwd=str(BASE_DIR), stdout=sp.DEVNULL, stderr=sp.DEVNULL, creationflags=creationflags)
+        return jsonify({"success": True, "message": "Фоновый помощник с иконкой в трее запускается."})
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/system/lan", methods=["POST"])
+def system_lan_save():
+    data = request.get_json(force=True, silent=True) or {}
+    try:
+        settings = save_settings(SETTINGS_PATH, {
+            "lan_access": bool(data.get("lan_access")),
+            "lan_key": data.get("lan_key", ""),
+        })
+        _SETTINGS_CACHE["mtime"] = None
+        _SETTINGS_CACHE["data"] = None
+        restarted = None
+        if bool(data.get("restart", True)):
+            restarted = updater.schedule_restart(BASE_DIR, port=APP_PORT, delay=1.5)
+        return jsonify({
+            "success": True,
+            "lan_access": settings["lan_access"],
+            "message": "Настройки сети сохранены" + (". Сервер перезапускается — страница обновится через несколько секунд." if restarted else "."),
+            "restart": restarted,
+            "system": _system_state(),
+        })
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": str(exc)}), 400
+
+
+@app.route("/api/system/open-firewall.bat", methods=["GET"])
+def system_firewall_bat():
+    """Скрипт для запуска от имени администратора: открывает порт Pixel Photos в брандмауэре Windows."""
+    port = APP_PORT
+    bat = f"""@echo off
+net session >nul 2>&1
+if errorlevel 1 (
+    echo Right-click this file and choose "Run as administrator".
+    pause
+    exit /b 1
+)
+netsh advfirewall firewall delete rule name="Pixel Photos (TCP {port})" >nul 2>&1
+netsh advfirewall firewall add rule name="Pixel Photos (TCP {port})" dir=in action=allow protocol=TCP localport={port}
+echo Firewall rule added for TCP port {port}.
+pause
+"""
+    bat = bat.replace("\n", "\r\n")
+    return Response(bat, mimetype="application/x-bat", headers={"Content-Disposition": "attachment; filename=PixelPhotos-Open-Firewall.bat"})
+
+
+@app.route("/api/system/qr.svg", methods=["GET"])
+def system_qr_svg():
+    text = (request.args.get("text") or "")[:600]
+    if not text:
+        return jsonify({"error": "Пустой текст QR"}), 400
+    try:
+        svg = make_qr_svg(text)
+        return Response(svg, mimetype="image/svg+xml", headers={"Cache-Control": "no-store"})
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/lan/key-check", methods=["POST"])
+def lan_key_check():
+    data = request.get_json(force=True, silent=True) or {}
+    lan_key = (_get_cached_app_settings().get("lan_key") or "").strip()
+    if not lan_key or (data.get("key") or "") == lan_key:
+        return jsonify({"ok": True})
+    return jsonify({"ok": False, "error": "Неверный ключ"}), 401
+
+
+# --- Потоковый приём файлов (LAN и браузер без простоя сети) ---
+
+def _form_bool(name: str):
+    raw = request.form.get(name)
+    if raw is None:
+        return None
+    return str(raw).lower() in ("1", "true", "on", "yes")
+
+
+@app.route("/api/ingest/start", methods=["POST"])
+def ingest_start():
+    if not auth_manager or not auth_manager.is_authenticated():
+        return jsonify({"error": "Аккаунт не подключён. Войдите через Google."}), 401
+    data = request.get_json(force=True, silent=True) or {}
+    session = get_ingest_manager().create_session(
+        expected_total=data.get("expected_total"),
+        workers=data.get("workers") or 3,
+        album_mode=data.get("album_mode") or "per_folder",
+        album_name=data.get("album_name") or "Files",
+        skip_uploaded=bool(data.get("skip_uploaded", True)),
+        default_archive=bool(data.get("archive", False)),
+        default_favorite=bool(data.get("favorite", False)),
+        auto_flush=bool(data.get("auto_flush", True)),
+        draft_label=data.get("label") or "",
+    )
+    return jsonify({"success": True, "session": session})
+
+
+@app.route("/api/ingest/<sid>/file", methods=["POST"])
+def ingest_file(sid: str):
+    if not auth_manager or not auth_manager.is_authenticated():
+        return jsonify({"error": "Аккаунт не подключён"}), 401
+    if "file" not in request.files or not request.files["file"].filename:
+        return jsonify({"error": "Файл не передан"}), 400
+    last_modified = None
+    if request.form.get("last_modified"):
+        try:
+            last_modified = float(request.form.get("last_modified"))
+        except ValueError:
+            pass
+    try:
+        res = get_ingest_manager().add_file(
+            sid,
+            request.files["file"],
+            original_name=request.form.get("original_name"),
+            album_name=request.form.get("album_name") or "",
+            rel_dir=request.form.get("rel_dir") or "",
+            archive=_form_bool("archive"),
+            favorite=_form_bool("favorite"),
+            last_modified=last_modified,
+        )
+        return jsonify({"success": True, **res})
+    except KeyError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Ошибка приёма файла в ingest-сессию %s", sid)
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/ingest/<sid>/seal", methods=["POST"])
+def ingest_seal(sid: str):
+    try:
+        return jsonify({"success": True, "session": get_ingest_manager().seal_session(sid)})
+    except KeyError as exc:
+        return jsonify({"error": str(exc)}), 404
+
+
+@app.route("/api/ingest/<sid>", methods=["GET"])
+def ingest_status(sid: str):
+    try:
+        return jsonify({"success": True, "session": get_ingest_manager().get_session(sid)})
+    except KeyError as exc:
+        return jsonify({"error": str(exc)}), 404
+
+
+@app.route("/api/ingest/<sid>/cancel", methods=["POST"])
+def ingest_cancel(sid: str):
+    try:
+        return jsonify({"success": True, "session": get_ingest_manager().cancel_session(sid)})
+    except KeyError as exc:
+        return jsonify({"error": str(exc)}), 404
+
+
+# --- Черновики контекстного меню ПКМ ---
+
+@app.route("/api/context/prepare", methods=["POST"])
+def context_prepare():
+    if not auth_manager or not auth_manager.is_authenticated():
+        return jsonify({"error": "Аккаунт не подключён. Войдите через Google в веб-интерфейсе сервера."}), 401
+    data = request.get_json(force=True, silent=True) or {}
+    raw_paths = data.get("paths") or []
+    if not isinstance(raw_paths, list) or not raw_paths:
+        return jsonify({"error": "Не переданы пути файлов/папок"}), 400
+    clean = []
+    for p in raw_paths[:5000]:
+        s = str(p or "").strip().strip('"')
+        if s and "\x00" not in s:
+            clean.append(s)
+    try:
+        result = get_draft_manager().create(clean)
+        return jsonify(result)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Ошибка подготовки черновика ПКМ")
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/context/draft/<did>", methods=["GET"])
+def context_draft_get(did: str):
+    try:
+        return jsonify({"success": True, "draft": get_draft_manager().get_draft(did)})
+    except KeyError as exc:
+        return jsonify({"error": str(exc), "gone": True}), 404
+
+
+@app.route("/api/context/draft/<did>/expect", methods=["POST"])
+def context_draft_expect(did: str):
+    data = request.get_json(force=True, silent=True) or {}
+    try:
+        get_draft_manager().expect_upload(did, int(data.get("count") or 0))
+        return jsonify({"success": True})
+    except (KeyError, ValueError) as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@app.route("/api/context/draft/<did>/file", methods=["POST"])
+def context_draft_file(did: str):
+    if "file" not in request.files or not request.files["file"].filename:
+        return jsonify({"error": "Файл не передан"}), 400
+    last_modified = None
+    if request.form.get("last_modified"):
+        try:
+            last_modified = float(request.form.get("last_modified"))
+        except ValueError:
+            pass
+    try:
+        get_draft_manager().add_uploaded_file(
+            did, request.files["file"], rel_dir=request.form.get("rel_dir") or "", last_modified=last_modified,
+        )
+        return jsonify({"success": True})
+    except KeyError as exc:
+        return jsonify({"error": str(exc), "gone": True}), 404
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@app.route("/api/context/draft/<did>/zip", methods=["POST"])
+def context_draft_zip(did: str):
+    if "file" not in request.files or not request.files["file"].filename:
+        return jsonify({"error": "ZIP не передан"}), 400
+    try:
+        get_draft_manager().add_uploaded_zip(did, request.files["file"])
+        return jsonify({"success": True})
+    except KeyError as exc:
+        return jsonify({"error": str(exc), "gone": True}), 404
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Ошибка загрузки ZIP в черновик ПКМ: %s", exc)
+        try:
+            get_draft_manager().record_upload_error(did, request.files["file"].filename)
+        except Exception:  # noqa: BLE001
+            pass
+        return jsonify({"error": str(exc)}), 400
+
+
+@app.route("/api/context/draft/<did>/upload-error", methods=["POST"])
+def context_draft_upload_error(did: str):
+    data = request.get_json(force=True, silent=True) or {}
+    try:
+        get_draft_manager().record_upload_error(did, data.get("name") or "")
+        return jsonify({"success": True})
+    except KeyError as exc:
+        return jsonify({"error": str(exc)}), 404
+
+
+@app.route("/api/context/draft/<did>/finalize-upload", methods=["POST"])
+def context_draft_finalize_upload(did: str):
+    try:
+        get_draft_manager().finalize_upload(did)
+        return jsonify({"success": True})
+    except KeyError as exc:
+        return jsonify({"error": str(exc), "gone": True}), 404
+
+
+@app.route("/api/context/draft/<did>/start", methods=["POST"])
+def context_draft_start(did: str):
+    if not auth_manager or not auth_manager.is_authenticated():
+        return jsonify({"error": "Аккаунт не подключён"}), 401
+    data = request.get_json(force=True, silent=True) or {}
+    try:
+        job = get_draft_manager().start_job(did, data)
+        return jsonify({"success": True, "job": job})
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except KeyError as exc:
+        return jsonify({"error": str(exc), "gone": True}), 404
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Ошибка запуска задания из черновика ПКМ")
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/context/draft/<did>/cancel", methods=["POST"])
+def context_draft_cancel(did: str):
+    get_draft_manager().cancel(did)
+    return jsonify({"success": True})
+
+
+# --- Скачивание LAN-клиента для другого ПК в локальной сети ---
+
+LAN_CLIENT_DIR = BASE_DIR / "integrations" / "lan_client"
+
+
+@app.route("/api/client/pixel_client.py", methods=["GET"])
+def download_lan_client_py():
+    return send_file(LAN_CLIENT_DIR / "pixel_client.py", mimetype="text/x-python", as_attachment=True, download_name="pixel_client.py")
+
+
+@app.route("/api/client/context_menu_launcher.py", methods=["GET"])
+def download_lan_ctx_launcher_py():
+    return send_file(get_sys_integration().launcher_script(), mimetype="text/x-python", as_attachment=True, download_name="context_menu_launcher.py")
+
+
+@app.route("/api/client/install-client.bat", methods=["GET"])
+def download_lan_client_bat():
+    server = (request.args.get("server") or request.url_root.rstrip("/")).strip()
+    server = "".join(ch for ch in server if ch not in '"&|^<>%\r\n').rstrip("/")
+    bat = f"""@echo off
+chcp 65001 > nul
+setlocal
+set "SERVER_URL={server}"
+set "APP_DIR=%APPDATA%\\PixelPhotosClient"
+if not exist "%APP_DIR%" mkdir "%APP_DIR%"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Invoke-WebRequest -Uri '%SERVER_URL%/api/client/pixel_client.py' -OutFile '%APP_DIR%\\pixel_client.py' -UseBasicParsing"
+if errorlevel 1 (
+    echo Failed to download pixel_client.py from %SERVER_URL%.
+    pause
+    exit /b 1
+)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Invoke-WebRequest -Uri '%SERVER_URL%/api/client/context_menu_launcher.py' -OutFile '%APP_DIR%\\context_menu_launcher.py' -UseBasicParsing"
+set "PYCMD=python"
+where python.exe >nul 2>nul
+if errorlevel 1 set "PYCMD=py"
+"%PYCMD%" "%APP_DIR%\\pixel_client.py" install --server "%SERVER_URL%"
+if errorlevel 1 (
+    echo Installation stopped. Check the message above.
+    pause
+    exit /b 1
+)
+echo.
+echo Pixel Photos LAN Client installed!
+echo Right-click any file/folder and choose "Pixel Photos" to open the upload dialog.
+echo To watch a folder automatically in background, run:
+echo   "%PYCMD%" "%APP_DIR%\\pixel_client.py" install --server "%SERVER_URL%" --watch-folder "D:\\FolderToWatch"
+echo.
+pause
+"""
+    bat = bat.replace("\n", "\r\n")
+    return Response(bat, mimetype="application/x-bat", headers={"Content-Disposition": "attachment; filename=PixelPhotos-LAN-Client-Install.bat"})
+
+
 if __name__ == "__main__":
     logger.info("=" * 60)
     logger.info("Pixel Photos (PC, Pixel XL mode) - запуск")
     logger.info("=" * 60)
     if not init_services():
         raise SystemExit("Не удалось инициализировать сервисы")
+    pid_path = DATA_DIR / "server.pid"
+    try:
+        pid_path.write_text(str(os.getpid()), encoding="ascii")
+    except OSError:
+        pass
     debug = os.environ.get("GP_DEBUG", "0") == "1"
-    host = os.environ.get("GP_HOST", "127.0.0.1")
-    port = int(os.environ.get("GP_PORT", "5000"))
-    logger.info("Откройте http://localhost:%s", port)
+    app_settings = _get_cached_app_settings()
+    default_host = "0.0.0.0" if app_settings.get("lan_access") else "127.0.0.1"
+    host = os.environ.get("GP_HOST") or default_host
+    port = int(os.environ.get("GP_PORT", str(APP_PORT)))
+    logger.info("Откройте http://localhost:%s (bind %s)", port, host)
     app.run(debug=debug, host=host, port=port, threaded=True, use_reloader=False)

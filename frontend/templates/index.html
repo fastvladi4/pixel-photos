@@ -5,7 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="theme-color" content="#0B57D0">
     <title>Pixel Photos — безлимитный бэкап в Google Photos</title>
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%230B57D0'/%3E%3Cpath d='M7 17l3-4 2 2.5L15 11l3 6H7zm1.5-7a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3z' fill='white'/%3E%3C/svg%3E">
+    <link rel="icon" type="image/png" sizes="192x192" href="{{ url_for('static', filename='icon.png') }}">
+    <link rel="alternate icon" href="{{ url_for('static', filename='icon.ico') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
 </head>
 <body>
@@ -267,6 +268,7 @@
                     <span class="chip" id="job-chip-skipped">Пропущено: 0</span>
                     <span class="chip primary" id="job-chip-albums" hidden></span>
                 </div>
+                <div id="job-live-files" class="job-live-files"></div>
                 <div id="job-albums" class="album-list"></div>
                 <div id="job-results" class="result-list"></div>
             </section>
@@ -356,7 +358,7 @@
             <div class="dialog-icon"><svg><use href="#i-settings"/></svg></div>
             <div class="dialog-title-wrap">
                 <div class="dialog-title">Настройки</div>
-                <div class="dialog-sub">Параметры загрузки по умолчанию и ShareX авто-загрузки</div>
+                <div class="dialog-sub">Загрузка, ShareX, фоновый режим, обновления и локальная сеть</div>
             </div>
             <button class="icon-btn" id="settings-close-btn" type="button" title="Закрыть"><svg><use href="#i-close"/></svg></button>
         </div>
@@ -364,6 +366,7 @@
             <div class="tabs" role="tablist" style="margin: 0 0 14px;">
                 <button class="tab active" type="button" id="set-tab-app-btn" role="tab">Приложение</button>
                 <button class="tab" type="button" id="set-tab-sharex-btn" role="tab">ShareX авто-загрузка</button>
+                <button class="tab" type="button" id="set-tab-system-btn" role="tab">Система</button>
             </div>
 
             <div id="set-panel-app">
@@ -452,8 +455,159 @@
             </details>
 
             </div>
+
+            <div id="set-panel-system" hidden>
+                <section class="sys-section">
+                    <div class="sys-head">
+                        <div>
+                            <div class="sys-title">Обновление проекта с GitHub</div>
+                            <div class="field-hint">git pull --ff-only → установка зависимостей (если менялся requirements.txt) → перезапуск сервера.</div>
+                        </div>
+                        <span class="chip" id="upd-badge">...</span>
+                    </div>
+                    <div class="field-hint" id="upd-current">Текущая версия: —</div>
+                    <div class="field-hint" id="upd-remote" style="margin-top:4px;"></div>
+                    <label class="switch" style="margin-top:8px;"><input type="checkbox" id="upd-stash"><span class="switch-track"><span class="switch-thumb"></span></span><span>Сохранять локальные правки файлов в git stash перед обновлением</span></label>
+                    <div class="actions" style="margin-top:10px;">
+                        <button class="btn tonal" id="upd-check-btn" type="button"><svg class="icon sm"><use href="#i-refresh"/></svg>Проверить обновления</button>
+                        <button class="btn filled" id="upd-apply-btn" type="button">Обновить и перезапустить</button>
+                    </div>
+                    <div id="upd-status" class="manual-status"></div>
+                </section>
+
+                <section class="sys-section">
+                    <div class="sys-head">
+                        <div class="sys-title">Фоновый режим и значок в трее (без окна CMD)</div>
+                        <span class="chip" id="sys-tray-badge">—</span>
+                    </div>
+                    <p class="field-hint">Трей-приложение работает в вашей сессии Windows (поэтому открывает окно входа в Google Chrome и видит ваши диски), сам запускает скрытый сервер, следит за ним и открывает страницу двойным кликом в браузере по умолчанию. В меню трея есть обновление с GitHub, перезапуск и автозагрузка.</p>
+                    <div class="switch-column" style="margin-top:8px;">
+                        <label class="switch"><input type="checkbox" id="sys-autostart-cb"><span class="switch-track"><span class="switch-thumb"></span></span><span>Запускать трей-приложение автоматически при входе в Windows</span></label>
+                    </div>
+                    <div class="actions" style="margin-top:10px;">
+                        <button class="btn filled" id="sys-tray-start-btn" type="button">Перейти в фон (трей) сейчас</button>
+                        <button class="btn tonal" id="sys-restart-btn" type="button">Перезапустить сервер</button>
+                    </div>
+                    <div id="sys-bg-status" class="manual-status"></div>
+                </section>
+
+                <section class="sys-section">
+                    <div class="sys-title">Пункт «Загрузить через Pixel Photos» в меню ПКМ Проводника</div>
+                    <p class="field-hint">Клик правой кнопкой по файлам или папкам в Windows → «Загрузить через Pixel Photos» → открывается модальное окно с уже выбранными файлами, деревом и настройками (★, Архив, альбомы). Записывается только в HKCU текущего пользователя — права администратора не нужны. Пункт также доступен прямо из меню трея.</p>
+                    <div class="switch-column" style="margin-top:8px;">
+                        <label class="switch"><input type="checkbox" id="sys-ctx-cb"><span class="switch-track"><span class="switch-thumb"></span></span><span>Добавить пункт в контекстное меню ПК этой машины</span></label>
+                    </div>
+                    <div class="field" style="margin-top:10px;">
+                        <label for="sys-ctx-server">К какому серверу обращаться из ПКМ (если ПКМ на другом ПК — укажите адрес LAN-сервера)</label>
+                        <div class="input-row">
+                            <input type="text" id="sys-ctx-server" class="input" placeholder="http://127.0.0.1:5000">
+                            <button class="btn tonal" id="sys-ctx-server-save" type="button">Сохранить</button>
+                        </div>
+                    </div>
+                    <div id="sys-ctx-status" class="manual-status"></div>
+                </section>
+
+                <section class="sys-section">
+                    <div class="sys-title">Локальная сеть (LAN): другой ПК, телефон или сервер друга</div>
+                    <p class="field-hint">Если проект установлен на одном ПК в квартире/офисе, а фото лежат на другом ПК — можно открывать веб-интерфейс по сети, показывать QR телефону или поставить лёгкий LAN-клиент на ПК с фото. Загрузка идёт конвейером (файлы сразу принимаются на диск сервера и сразу ставятся в очередь Google — без «пачек и простоев»).</p>
+                    <div class="field-hint" id="lan-status-line" style="margin-top:6px; font-weight:600;">—</div>
+                    <div class="switch-column" style="margin-top:8px;">
+                        <label class="switch"><input type="checkbox" id="lan-access-cb"><span class="switch-track"><span class="switch-thumb"></span></span><span>Открыть доступ из локальной сети (слушать 0.0.0.0, перезапуск сервера)</span></label>
+                    </div>
+                    <div class="field" style="margin-top:10px;">
+                        <label for="lan-key-input">Ключ доступа LAN (необязательно — защищает от посторонних в Wi-Fi; для 127.0.0.1 не требуется)</label>
+                        <div class="input-row">
+                            <input type="text" id="lan-key-input" class="input" placeholder="Например: дом-2026 (пусто — без ключа)" autocomplete="off">
+                            <button class="btn tonal" id="lan-save-btn" type="button">Сохранить сеть</button>
+                        </div>
+                    </div>
+                    <div class="field" style="margin-top:10px;">
+                        <label for="lan-url-select">Адрес сервера для других устройств в сети</label>
+                        <div class="input-row">
+                            <select id="lan-url-select" class="input select"></select>
+                            <button class="btn tonal" id="lan-copy-url-btn" type="button">Копировать</button>
+                        </div>
+                    </div>
+                    <div class="lan-qr-row">
+                        <div class="lan-qr-box" id="lan-qr-box"></div>
+                        <div style="flex:1; min-width:200px;">
+                            <div class="field-hint">Наведите камеру телефона (в той же Wi-Fi сети) — откроется Pixel Photos.</div>
+                            <div class="actions" style="margin-top:10px;">
+                                <a class="btn filled" id="lan-client-bat" href="/api/client/install-client.bat" download="PixelPhotos-LAN-Client-Install.bat">Скачать LAN-клиент (.bat)</a>
+                            </div>
+                            <p class="field-hint" style="margin-top:8px;"><b>Клиент для ПК с медиа (.bat)</b>: запустите на другом ПК (где лежат фото). Не требует pip и установки проекта: добавляет пункт в ПКМ, который открывает окно загрузки с этого сервера, и позволяет настроить «горячие папки» автозагрузки.</p>
+                            <p class="field-hint" style="margin-top:6px;">Если другой ПК не достукивается до сервера — скачайте <a href="/api/system/open-firewall.bat" download="PixelPhotos-Open-Firewall.bat">открытие порта в брандмауэре (.bat)</a> и запустите его <b>от имени администратора</b> на ПК сервера.</p>
+                        </div>
+                    </div>
+                    <div id="lan-status-msg" class="manual-status"></div>
+                </section>
+            </div>
         </div>
     </dialog>
+
+
+    <dialog id="context-upload-dialog" class="md-dialog ctx-dialog">
+        <div class="dialog-header">
+            <div class="dialog-icon"><svg><use href="#i-upload"/></svg></div>
+            <div class="dialog-title-wrap">
+                <div class="dialog-title">Загрузить в Google Photos (Pixel Photos)</div>
+                <div class="dialog-sub" id="ctx-sub">Файлы из проводника · отметьте нужные галочками и нажмите «Загрузить выбранное»</div>
+            </div>
+            <button class="icon-btn" id="ctx-close-btn" type="button" title="Закрыть"><svg><use href="#i-close"/></svg></button>
+        </div>
+        <div class="dialog-body">
+            <div id="ctx-info" class="info-banner" style="margin-bottom:12px;">Подготовка списка файлов...</div>
+            <div class="options-grid">
+                <div class="field">
+                    <label for="ctx-album-mode">Альбомы</label>
+                    <select id="ctx-album-mode" class="input select">
+                        <option value="per_folder" selected>По папкам</option>
+                        <option value="single">Один альбом на всё</option>
+                        <option value="none">Не создавать</option>
+                    </select>
+                </div>
+                <div class="field">
+                    <label for="ctx-album-name">Имя альбома</label>
+                    <input type="text" id="ctx-album-name" class="input" placeholder="По имени папки" disabled>
+                </div>
+                <div class="field">
+                    <label for="ctx-workers">Потоков</label>
+                    <select id="ctx-workers" class="input select">
+                        <option value="1">1</option><option value="2">2</option><option value="3" selected>3</option>
+                        <option value="4">4</option><option value="6">6</option><option value="8">8</option>
+                    </select>
+                </div>
+                <div class="switch-row compact" style="align-self:end; padding-bottom:14px;">
+                    <label class="switch"><input type="checkbox" id="ctx-skip" checked><span class="switch-track"><span class="switch-thumb"></span></span><span>Не дублировать</span></label>
+                </div>
+            </div>
+            <div id="ctx-tree-host"></div>
+            <div class="actions" style="margin-top:14px;">
+                <button class="btn filled" id="ctx-upload-btn" type="button" disabled><svg class="icon sm"><use href="#i-upload"/></svg><span id="ctx-upload-label">Загрузить выбранное</span></button>
+                <button class="btn text" id="ctx-cancel-btn" type="button">Отмена</button>
+            </div>
+            <div id="ctx-status" class="manual-status"></div>
+        </div>
+    </dialog>
+
+    <dialog id="lan-key-dialog" class="md-dialog" style="width:min(94vw,440px);">
+        <div class="dialog-header">
+            <div class="dialog-title-wrap">
+                <div class="dialog-title">Доступ к локальной сети</div>
+                <div class="dialog-sub">Этот сервер Pixel Photos защищён ключом LAN. Введите ключ — он сохранится в этом браузере.</div>
+            </div>
+        </div>
+        <div class="dialog-body">
+            <div class="field">
+                <input type="password" id="lan-key-enter-input" class="input" placeholder="Ключ доступа LAN" autocomplete="off">
+            </div>
+            <div class="actions" style="margin-top:12px;">
+                <button class="btn filled" id="lan-key-enter-btn" type="button">Подключиться</button>
+            </div>
+            <div id="lan-key-enter-error" class="manual-status err"></div>
+        </div>
+    </dialog>
+
 
     <script src="{{ url_for('static', filename='app.js') }}"></script>
 </body>

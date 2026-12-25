@@ -16,6 +16,9 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+import requests
+from requests.adapters import HTTPAdapter, Retry
+
 from gpmc import Client
 from gpmc import utils as gpmc_utils
 
@@ -80,6 +83,68 @@ class UploadError(Exception):
     pass
 
 
+class _SessionScope:
+    """Контекстный менеджер как у requests.Session, но НЕ закрывает общую сессию потока."""
+
+    def __init__(self, session: requests.Session):
+        self._session = session
+
+    def __enter__(self) -> requests.Session:
+        return self._session
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        # Соединения (TCP/TLS keep-alive) остаются открытыми для следующего файла этого потока
+        return False
+
+
+class _ThreadSessionPool:
+    """Постоянные HTTP-сессии на поток для экземпляра gpmc Api (подмена _new_session)."""
+
+    def __init__(self, proxy: str = ""):
+        self.proxy = proxy if isinstance(proxy, str) and proxy else ""
+        self._local = threading.local()
+        self._lock = threading.Lock()
+        self._all_sessions: List[requests.Session] = []
+
+    def _create_session(self) -> requests.Session:
+        sess = requests.Session()
+        # Вместо скрытых 10 ретраев gpmc с паузой до 8 минут — короткие повторы с потолком 6 сек;
+        # основные повторы и логирование выполняет наш цикл upload_media.
+        retries = Retry(
+            total=3,
+            backoff_factor=1,
+            backoff_max=6,
+            status_forcelist=[429, 502, 503, 504],
+            respect_retry_after_header=True,
+        )
+        adapter = HTTPAdapter(max_retries=retries, pool_connections=2, pool_maxsize=4)
+        sess.mount("http://", adapter)
+        sess.mount("https://", adapter)
+        if self.proxy:
+            sess.proxies = {"http": self.proxy, "https": self.proxy}
+            sess.verify = False
+        with self._lock:
+            self._all_sessions.append(sess)
+        return sess
+
+    def new_session(self) -> _SessionScope:
+        sess = getattr(self._local, "session", None)
+        if sess is None:
+            sess = self._create_session()
+            self._local.session = sess
+        return _SessionScope(sess)
+
+    def close_all(self) -> None:
+        with self._lock:
+            sessions = list(self._all_sessions)
+            self._all_sessions.clear()
+        for sess in sessions:
+            try:
+                sess.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 class GooglePhotosUploader:
     """Обёртка над gpmc.Client с поддержкой многопоточности и альбомов."""
 
@@ -89,10 +154,15 @@ class GooglePhotosUploader:
         self._local = threading.local()
         self._generation = 0
         self._gen_lock = threading.Lock()
+        self._session_pools: List[_ThreadSessionPool] = []
 
     def reset_client(self) -> None:
         with self._gen_lock:
             self._generation += 1
+            pools = list(self._session_pools)
+            self._session_pools.clear()
+        for pool in pools:
+            pool.close_all()
 
     def _get_client(self) -> Client:
         auth_data = self.auth_manager.get_auth_data()
@@ -109,6 +179,14 @@ class GooglePhotosUploader:
         ):
             logger.info("Создаю gpmc.Client для потока %s", threading.current_thread().name)
             cached = Client(auth_data=auth_data, timeout=self.timeout, log_level="WARNING")
+            pool = _ThreadSessionPool(proxy=getattr(cached.api, "proxy", ""))
+            try:
+                cached.api._new_session = pool.new_session
+            except Exception:  # noqa: BLE001
+                logger.debug("Не удалось установить keep-alive сессии gpmc", exc_info=True)
+            else:
+                with self._gen_lock:
+                    self._session_pools.append(pool)
             self._local.client = cached
             self._local.auth_data = auth_data
             self._local.generation = generation
@@ -144,6 +222,20 @@ class GooglePhotosUploader:
         last_error: Optional[str] = None
         attempts = 0
 
+        # SHA-1 считаем один раз: передаём готовый хеш в gpmc (чтобы не читал файл повторно)
+        # и используем его же для dedup_key архива/избранного (раньше файл читался дважды!).
+        hash_bytes: Optional[bytes] = None
+        dedup_key: Optional[str] = None
+        try:
+            hash_bytes, sha1_b64 = get_sha1_hash(abs_path)
+            dedup_key = gpmc_utils.urlsafe_base64(sha1_b64)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Не удалось предварительно вычислить SHA-1 для %s: %s", file_name, exc)
+
+        target_arg: Any = abs_path
+        if hash_bytes is not None:
+            target_arg = {Path(abs_path): {"hash": hash_bytes, "filename": file_name}}
+
         for attempt in range(1, UPLOAD_ATTEMPTS + 1):
             attempts = attempt
             with _GPMC_ERR_LOCK:
@@ -155,7 +247,7 @@ class GooglePhotosUploader:
                 logger.info("Загрузка через gpmc: %s (%s байт), попытка %s/%s",
                             abs_path, os.path.getsize(abs_path), attempt, UPLOAD_ATTEMPTS)
                 result = client.upload(
-                    target=abs_path,
+                    target=target_arg,
                     use_quota=use_quota,
                     saver=saver,
                     recursive=False,
@@ -216,11 +308,12 @@ class GooglePhotosUploader:
         }
 
         if archive or favorite:
-            try:
-                dedup_key = self.dedup_key_for_file(abs_path)
-            except Exception as exc:  # noqa: BLE001
-                response["warnings"].append(f"Не удалось вычислить SHA-1 для архива/избранного: {exc}")
-                dedup_key = None
+            if not dedup_key:
+                try:
+                    dedup_key = self.dedup_key_for_file(abs_path)
+                except Exception as exc:  # noqa: BLE001
+                    response["warnings"].append(f"Не удалось вычислить SHA-1 для архива/избранного: {exc}")
+                    dedup_key = None
             if dedup_key:
                 if favorite:
                     try:

@@ -229,6 +229,7 @@ class JobManager:
             "failed": 0,
             "skipped": 0,
             "current": None,
+            "current_files": {},
             "results": [],
             "albums": [],
             "error": None,
@@ -275,7 +276,12 @@ class JobManager:
         return self._public(job)
 
     def _public(self, job: Dict[str, Any]) -> Dict[str, Any]:
-        return {key: value for key, value in job.items() if not key.startswith("_")}
+        result = {key: value for key, value in job.items() if not key.startswith("_")}
+        result["current_files"] = [
+            {k: v for k, v in item.items() if not k.startswith("_")}
+            for item in (job.get("current_files") or {}).values()
+        ]
+        return result
 
     def get_job(self, job_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:
@@ -318,7 +324,7 @@ class JobManager:
     # Обработка одного файла (в потоке пула)
     # ------------------------------------------------------------------
 
-    def _process_path(self, path: str, options: Dict[str, Any]) -> Dict[str, Any]:
+    def _process_path(self, path: str, options: Dict[str, Any], job_id: Optional[str] = None) -> Dict[str, Any]:
         try:
             stat = os.stat(path)
         except OSError as exc:
@@ -346,11 +352,39 @@ class JobManager:
 
         archive_flag = item_flag["archive"] if item_flag is not None else options["archive"]
         favorite_flag = item_flag["favorite"] if item_flag is not None else options["favorite"]
+        def on_progress(event: Dict[str, Any]) -> None:
+            if not job_id:
+                return
+            phase = str(event.get("phase") or "")
+            now = time.time()
+            try:
+                key = os.path.abspath(str(event.get("path") or path))
+                completed = int(event.get("bytes_completed") or 0)
+                total = int(event.get("bytes_total") or 0)
+            except Exception:  # noqa: BLE001
+                return
+            with self._lock:
+                job = self._jobs.get(job_id)
+                if not job:
+                    return
+                cf = job.setdefault("current_files", {})
+                prev = cf.get(key) or {}
+                if phase == "uploading" and prev.get("phase") == "uploading" and now - prev.get("_ts", 0) < 0.2 and completed < total:
+                    return
+                cf[key] = {
+                    "name": event.get("filename") or os.path.basename(key),
+                    "phase": phase,
+                    "completed": completed,
+                    "total": total,
+                    "_ts": now,
+                }
+
         result = self.uploader.upload_media(
             path,
             folder_name=options["folder_name"],
             archive=archive_flag,
             favorite=favorite_flag,
+            progress_callback=on_progress,
         )
         if item_flag is not None and item_flag.get("album_name"):
             result["album_override"] = item_flag["album_name"]
@@ -398,7 +432,7 @@ class JobManager:
         )
 
         executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="upload")
-        futures = {executor.submit(self._process_path, path, options): path for path in paths}
+        futures = {executor.submit(self._process_path, path, options, job_id): path for path in paths}
         cancelled = False
         try:
             for future in as_completed(futures):
@@ -432,6 +466,7 @@ class JobManager:
                     else:
                         job["failed"] += 1
                     job["current"] = None
+                    job.setdefault("current_files", {}).pop(os.path.abspath(futures[future]), None)
                     job["results"].append({
                         "path": result.get("path") or futures[future],
                         "file_name": result.get("file_name") or os.path.basename(futures[future]),

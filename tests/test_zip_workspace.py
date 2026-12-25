@@ -156,7 +156,7 @@ class ZipWorkspaceTests(unittest.TestCase):
                     self.upload_flags = []
                     self.albums = []
 
-                def upload_media(self, path, folder_name="Pictures", archive=False, favorite=False):
+                def upload_media(self, path, folder_name="Pictures", archive=False, favorite=False, **kwargs):
                     self.upload_flags.append((os.path.basename(path), archive, favorite))
                     return {
                         "success": True,

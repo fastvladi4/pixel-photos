@@ -17,6 +17,8 @@ DEFAULT_SETTINGS: Dict = {
     "skip_uploaded": True,
     "recursive": True,
     "media_type": "all",  # all | image | video
+    "lan_access": False,   # слушать 0.0.0.0 (доступ из локальной сети)
+    "lan_key": "",         # необязательный ключ доступа для клиентов не с 127.0.0.1
 }
 
 
@@ -33,9 +35,12 @@ def validate_settings(data: Dict, base: Dict = None) -> Dict:
         result["album_mode"] = data["album_mode"]
     if data.get("media_type") in ("all", "image", "video"):
         result["media_type"] = data["media_type"]
-    for key in ("archive", "favorite", "skip_uploaded", "recursive"):
+    for key in ("archive", "favorite", "skip_uploaded", "recursive", "lan_access"):
         if key in data:
             result[key] = bool(data[key])
+    if "lan_key" in data:
+        raw_key = str(data.get("lan_key") or "").strip()
+        result["lan_key"] = "".join(ch for ch in raw_key if ch.isalnum() or ch in "-_")[:64]
     return result
 
 

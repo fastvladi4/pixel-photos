@@ -10,6 +10,38 @@ const state = {
 
 const $ = (id) => document.getElementById(id);
 
+const _nativeFetch = window.fetch.bind(window);
+window.fetch = (input, init = {}) => {
+    let url = '';
+    try {
+        url = typeof input === 'string' ? input : ((input && input.url) || '');
+        const lanKey = localStorage.getItem('pixel-photos-lan-key') || '';
+        if (lanKey && url.includes('/api/')) {
+            const headers = new Headers(init.headers || (typeof input !== 'string' && input.headers) || {});
+            if (!headers.has('X-LAN-Key')) headers.set('X-LAN-Key', lanKey);
+            init = Object.assign({}, init, { headers });
+        }
+    } catch (e) { /* игнорируем */ }
+    return _nativeFetch(input, init).then((resp) => {
+        if (resp.status === 401 && url.includes('/api/')) {
+            try {
+                resp.clone().json().then((d) => {
+                    if (d && d.code === 'lan_key_required' && typeof showLanKeyDialog === 'function') showLanKeyDialog();
+                }).catch(() => {});
+            } catch (e) { /* игнорируем */ }
+        }
+        return resp;
+    });
+};
+
+function showLanKeyDialog() {
+    const dlg = $('lan-key-dialog');
+    if (dlg && !dlg.open) {
+        $('lan-key-enter-error').textContent = '';
+        dlg.showModal();
+    }
+}
+
 /* ------------------------------------------------------------------------- */
 /* Тема                                                                      */
 /* ------------------------------------------------------------------------- */
@@ -352,12 +384,32 @@ function renderAlbums(job) {
 
 function renderJob(job) {
     const total = job.total || 0;
-    const percent = total ? Math.round((job.done / total) * 100) : 0;
+    const isReceiving = job.phase === 'receiving';
+    const percent = total ? Math.min(100, Math.round(((isReceiving ? (job.received || 0) : (job.done || 0)) / total) * 100)) : (job.done ? 100 : 0);
     $('job-fill').style.width = `${percent}%`;
     const statusNames = { queued: 'В очереди', running: 'Загрузка', done: 'Готово', error: 'Ошибка', cancelled: 'Отменено' };
     let phaseText = statusNames[job.status] || job.status;
     if (job.phase === 'albums') phaseText = 'Создаю альбомы';
-    $('job-sub').textContent = `${phaseText}: ${job.done} из ${total}` + (job.current ? ` · сейчас: ${job.current}` : '');
+    if (isReceiving) phaseText = 'Приём файлов на сервер';
+    if (isReceiving) {
+        $('job-sub').textContent = `Принято на сервер: ${job.received || 0} из ${total} · в Google загружено: ${job.done || 0}`;
+    } else {
+        $('job-sub').textContent = `${phaseText}: ${job.done} из ${total}` + (job.current ? ` · сейчас: ${job.current}` : '');
+    }
+    const liveBox = $('job-live-files');
+    if (liveBox) {
+        const cfs = Array.isArray(job.current_files) ? job.current_files.slice(0, 6) : [];
+        if (cfs.length && !['done', 'cancelled', 'error'].includes(job.status)) {
+            const phaseLabels = { hashing: 'SHA-1', checking: 'проверка', uploading: 'отправка', finalizing: 'сохранение', skipped: 'пропуск' };
+            liveBox.innerHTML = cfs.map((cf) => {
+                const pct = cf.total ? Math.min(100, Math.round((cf.completed || 0) * 100 / cf.total)) : 0;
+                const sizes = cf.total ? ` (${formatBytes(cf.completed || 0)} / ${formatBytes(cf.total)})` : '';
+                return `<div class="job-live-file"><span>${escapeHtml(cf.name || '')} — ${phaseLabels[cf.phase] || cf.phase || ''}</span><b>${pct}%${sizes}</b></div>`;
+            }).join('');
+        } else {
+            liveBox.innerHTML = '';
+        }
+    }
     $('job-chip-done').textContent = `${job.done} / ${total}`;
     $('job-chip-success').textContent = `Успешно: ${job.success}`;
     $('job-chip-failed').textContent = `Ошибки: ${job.failed}`;
@@ -405,8 +457,9 @@ async function pollJob(jobId) {
 }
 
 async function cancelJob() {
-    if (!state.activeJobId) return;
-    await fetch(`/api/jobs/${state.activeJobId}/cancel`, { method: 'POST' }).catch(() => {});
+    if (state.activeJobId) await fetch(`/api/jobs/${state.activeJobId}/cancel`, { method: 'POST' }).catch(() => {});
+    if (state.activeIngestId) await fetch(`/api/ingest/${state.activeIngestId}/cancel`, { method: 'POST' }).catch(() => {});
+    if (state.track) state.track.cancelledByUser = true;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -466,6 +519,8 @@ class TreeWidget {
                     <button type="button" class="tree-tool-btn" data-act="collapse">Свернуть</button>
                     <button type="button" class="tree-tool-btn" data-act="all">Все ✓</button>
                     <button type="button" class="tree-tool-btn" data-act="none">Снять</button>
+                    <button type="button" class="tree-tool-btn" data-act="fav_all" title="Поставить/снять избранное для всех файлов">★ всем</button>
+                    <button type="button" class="tree-tool-btn" data-act="arc_all" title="Поставить/снять архив для всех файлов">Архив всем</button>
                     ${this.opts.hideSyntheticRoot ? '<button type="button" class="tree-tool-btn" data-act="clear">Очистить</button>' : '<button type="button" class="tree-tool-btn" data-act="close" title="Скрыть дерево">✕</button>'}
                 </div>
             </div>
@@ -486,6 +541,16 @@ class TreeWidget {
                 if (act === 'collapse') Object.values(this.nodes).forEach((n) => { if (n.type === 'dir') n.expanded = (n.id === this.rootId); });
                 if (act === 'all') Object.values(this.nodes).forEach((n) => { n.checked = true; });
                 if (act === 'none') Object.values(this.nodes).forEach((n) => { n.checked = false; });
+                if (act === 'fav_all' && this.rootId) {
+                    const files = Object.values(this.nodes).filter((n) => n.type === 'file');
+                    const target = !files.length || !files.every((n) => n.fav);
+                    this._setSubtree(this.rootId, 'fav', target);
+                }
+                if (act === 'arc_all' && this.rootId) {
+                    const files = Object.values(this.nodes).filter((n) => n.type === 'file');
+                    const target = !files.length || !files.every((n) => n.arc);
+                    this._setSubtree(this.rootId, 'arc', target);
+                }
                 if (act === 'close' || act === 'clear') { this.clear(); return; }
                 this.render();
             });
@@ -623,6 +688,17 @@ class TreeWidget {
             this.nodes[parentId].childIds.push(id);
             this.nodes[id].file = file;
         });
+        this.panel.hidden = false;
+        this.render();
+    }
+
+    // Замена дерева списком узлов верхнего уровня (под синтетический корень)
+    setRoots(childrenArray, opts = {}) {
+        this.nodes = {};
+        this.nextId = 1;
+        this.synthetic = true;
+        this.rootId = this._makeNode({ type: 'dir', name: '__root__', synthetic: true, children: [] }, null, 0, { source: 'pc' });
+        (childrenArray || []).forEach((ch) => this.appendSubtree(ch, this.rootId, opts));
         this.panel.hidden = false;
         this.render();
     }
@@ -1011,21 +1087,6 @@ function _mergePcTreeIntoFilesTree(rootJson) {
     filesTree.render();
 }
 
-async function uploadSingleBrowserItem(item, albumName) {
-    const fd = new FormData();
-    fd.append('file', item.file);
-    fd.append('original_name', item.name);
-    fd.append('last_modified', String(item.file.lastModified || Date.now()));
-    fd.append('archive', item.archive ? '1' : '0');
-    fd.append('favorite', item.favorite ? '1' : '0');
-    if (albumName) fd.append('album_name', albumName);
-    const response = await fetch('/api/upload', { method: 'POST', body: fd });
-    let data = {};
-    try { data = await response.json(); } catch (e) { /* ignore */ }
-    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
-    return data;
-}
-
 async function uploadFilesTab() {
     if (!requireAuth()) return;
     const selected = filesTree.getSelectedFiles();
@@ -1058,71 +1119,108 @@ async function uploadFilesTab() {
     $('files-upload-btn').disabled = true;
     $('files-browser-results').innerHTML = '';
 
-    const tasks = [];
+    const track = {
+        jobIds: [],
+        ingestIds: [],
+        sourcesPlanned: (pcItems.length ? 1 : 0) + (browserItems.length ? 1 : 0),
+        sourcesLaunched: 0,
+        timer: null,
+        finished: false,
+    };
+    state.track = track;
+    $('job-card').hidden = false;
+    $('job-title').textContent = 'Загрузка выбранного (Файлы и ZIP)';
+    $('job-sub').textContent = 'Запускаю передачу...';
+    $('job-albums').innerHTML = '';
+    $('job-chip-albums').hidden = true;
+    $('job-results').innerHTML = '';
 
-    // 1. Файлы по путям на сервере (включая распакованные ZIP) — через фоновое задание
-    if (pcItems.length) {
-        tasks.push((async () => {
-            const response = await fetch('/api/upload/path', {
-                method: 'POST', headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    items: pcItems, workers, album_mode: albumMode,
-                    album_name: albumInput || 'Files', skip_uploaded: skip,
-                    archive: false, favorite: false,
-                    workspace_ids: Array.from(workspaceIds),
-                }),
-            });
-            const data = await response.json();
-            if (!response.ok) throw new Error(data.error || 'Не удалось запустить загрузку путей');
-            state.activeJobId = data.job.id;
-            $('job-card').hidden = false;
-            $('job-title').textContent = 'Загрузка выбранного (пути и ZIP)';
-            $('job-sub').textContent = `Файлов в очереди: ${data.job.total} · потоков: ${data.job.workers}`;
-            $('job-albums').innerHTML = '';
-            $('job-chip-albums').hidden = true;
-            $('job-results').innerHTML = '';
-            startJobPolling(data.job.id);
-        })());
+    async function launchPcPaths() {
+        if (!pcItems.length) return;
+        const response = await fetch('/api/upload/path', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                items: pcItems, workers, album_mode: albumMode,
+                album_name: albumInput || 'Files', skip_uploaded: skip,
+                archive: false, favorite: false,
+                workspace_ids: Array.from(workspaceIds),
+            }),
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'Не удалось запустить загрузку путей');
+        track.jobIds.push(data.job.id);
+        state.activeJobId = data.job.id;
+        track.sourcesLaunched++;
+        ensureTrackPolling(track);
     }
 
-    // 2. Браузерные File-объекты — через /api/upload с малым параллелизмом
-    if (browserItems.length) {
-        tasks.push((async () => {
-            let done = 0;
-            const results = [];
-            $('files-browser-progress').hidden = false;
-            $('files-browser-fill').style.width = '0%';
-            $('files-browser-text').textContent = `Загрузка файлов из браузера: 0 / ${browserItems.length}`;
-            const queue = browserItems.slice();
-            const concurrency = Math.min(workers, 4);
+    async function launchBrowserIngest() {
+        if (!browserItems.length) return;
+        const startResp = await fetch('/api/ingest/start', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                expected_total: browserItems.length,
+                workers, album_mode: albumMode, album_name: albumInput || 'Files',
+                skip_uploaded: skip, archive: false, favorite: false,
+            }),
+        });
+        const startData = await startResp.json();
+        if (!startResp.ok) throw new Error(startData.error || 'Не удалось создать сессию приёма');
+        const sid = startData.session.id;
+        track.ingestIds.push(sid);
+        state.activeIngestId = sid;
+        track.sourcesLaunched++;  // сессия уже видна поллеру как receiving
+        ensureTrackPolling(track);
 
-            async function workerLoop() {
-                while (queue.length) {
-                    const entry = queue.shift();
-                    if (!entry) break;
-                    try {
-                        const res = await uploadSingleBrowserItem(entry.item, entry.albumName);
-                        results.push({ file_name: entry.item.name, success: true, size: entry.item.size, archived: res.archived, favorited: res.favorited, album: entry.albumName });
-                    } catch (error) {
-                        results.push({ file_name: entry.item.name, success: false, error: error.message, size: entry.item.size });
-                    }
-                    done++;
-                    $('files-browser-fill').style.width = `${Math.round(done / browserItems.length * 100)}%`;
-                    $('files-browser-text').textContent = `Файлы из браузера: ${done} / ${browserItems.length}`;
-                    $('files-browser-results').innerHTML = results.map(renderResultRow).join('');
+        let done = 0;
+        const failedNames = [];
+        $('files-browser-progress').hidden = false;
+        $('files-browser-fill').style.width = '0%';
+        $('files-browser-text').textContent = `Передача на сервер: 0 / ${browserItems.length}`;
+        const queue = browserItems.slice();
+        const concurrency = Math.min(Math.max(workers, 3), 6);
+        const t0 = Date.now();
+
+        async function workerLoop() {
+            while (queue.length) {
+                const entry = queue.shift();
+                if (!entry) break;
+                const fd = new FormData();
+                fd.append('file', entry.item.file);
+                fd.append('original_name', entry.item.name);
+                fd.append('last_modified', String(entry.item.file.lastModified || Date.now()));
+                fd.append('archive', entry.item.arc ? '1' : '0');
+                fd.append('favorite', entry.item.fav ? '1' : '0');
+                fd.append('album_name', entry.albumName || '');
+                fd.append('rel_dir', entry.albumName || '');
+                try {
+                    const r = await fetch(`/api/ingest/${sid}/file`, { method: 'POST', body: fd });
+                    const d = await r.json();
+                    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+                } catch (err) {
+                    failedNames.push(`${entry.item.name}: ${err.message}`);
                 }
+                done++;
+                $('files-browser-fill').style.width = `${Math.round(done / browserItems.length * 100)}%`;
+                const secs = Math.max(1, (Date.now() - t0) / 1000);
+                $('files-browser-text').textContent = `Передача файлов на сервер (LAN): ${done} / ${browserItems.length} · ${Math.round(done / secs)} файлов/с`;
             }
-            await Promise.all(Array.from({ length: Math.min(concurrency, browserItems.length) }, workerLoop));
-            loadHistory();
-            const ok = results.filter((r) => r.success).length;
-            filesInfo(`Браузерные файлы обработаны: успешно ${ok}, ошибок ${results.length - ok}${pcItems.length ? '. Задание по путям идёт ниже.' : '.'}`);
-        })());
+        }
+        await Promise.all(Array.from({ length: Math.min(concurrency, browserItems.length) }, workerLoop));
+        await fetch(`/api/ingest/${sid}/seal`, { method: 'POST' }).catch(() => {});
+        state.activeIngestId = null;
+        $('files-browser-text').textContent = failedNames.length
+            ? `Передано на сервер с ошибками (${failedNames.length}): ${failedNames[0]}`
+            : 'Все файлы переданы на сервер — загрузка в Google продолжается в карточке задания ниже.';
     }
 
     try {
-        await Promise.all(tasks);
-        if (!browserItems.length) filesInfo('Задание запущено — смотрите прогресс в карточке ниже.');
+        await Promise.all([launchPcPaths(), launchBrowserIngest()]);
+        if (!browserItems.length) $('files-browser-progress').hidden = true;
+        filesInfo('Задание запущено — смотрите прогресс, активные файлы и альбомы в карточке ниже.');
         showSnackbar('Загрузка запущена');
+        ensureTrackPolling(track);
+        $('job-card').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     } catch (error) {
         filesInfo(escapeHtml(error.message), 'error');
         showSnackbar(error.message, 'error');
@@ -1130,6 +1228,72 @@ async function uploadFilesTab() {
         filesUploading = false;
         $('files-upload-btn').disabled = filesTree.getSelectedFiles().length === 0;
     }
+}
+
+function ensureTrackPolling(track) {
+    if (track.timer || track.finished) return;
+    const tick = async () => {
+        if (state.track !== track) { clearInterval(track.timer); track.timer = null; return; }
+        try {
+            const reqs = [];
+            track.jobIds.forEach((jid) => reqs.push(fetch(`/api/jobs/${jid}`).then((r) => r.json()).then((d) => ({ kind: 'job', d })).catch(() => null)));
+            track.ingestIds.forEach((sid) => reqs.push(fetch(`/api/ingest/${sid}`).then((r) => r.json()).then((d) => ({ kind: 'ingest', d })).catch(() => null)));
+            const settled = await Promise.all(reqs);
+            const jobsList = [];
+            let receiving = false;
+            let receivedSum = 0;
+            settled.forEach((entry) => {
+                if (!entry) return;
+                if (entry.kind === 'job' && entry.d.job) jobsList.push(entry.d.job);
+                if (entry.kind === 'ingest' && entry.d.session) {
+                    const s = entry.d.session;
+                    receivedSum += s.received || 0;
+                    if (s.phase === 'receiving') receiving = true;
+                    // Разворачиваем задания ingest-сессии из общего списка jobs через results/albums суммирование
+                    jobsList.push({
+                        id: s.id, status: s.status, phase: s.phase, total: s.total, done: s.done,
+                        success: s.success, failed: s.failed, skipped: s.skipped,
+                        results: s.results || [], albums: s.albums || [], current_files: s.current_files || [],
+                    });
+                }
+            });
+            const total = jobsList.reduce((a, j) => a + (j.total || 0), 0);
+            const done = jobsList.reduce((a, j) => a + (j.done || 0), 0);
+            const merged = {
+                status: 'running',
+                phase: receiving ? 'receiving' : (jobsList.some((j) => j.phase === 'albums' && j.status !== 'done') ? 'albums' : 'uploading'),
+                total: total || (track.ingestIds.length ? 1 : 0),
+                received: receivedSum,
+                done,
+                success: jobsList.reduce((a, j) => a + (j.success || 0), 0),
+                failed: jobsList.reduce((a, j) => a + (j.failed || 0), 0),
+                skipped: jobsList.reduce((a, j) => a + (j.skipped || 0), 0),
+                current: '',
+                current_files: jobsList.flatMap((j) => j.current_files || []),
+                results: jobsList.flatMap((j) => j.results || []),
+                albums: jobsList.flatMap((j) => j.albums || []),
+            };
+            const allTerminal = jobsList.length > 0 && jobsList.every((j) => ['done', 'error', 'cancelled'].includes(j.status)) && !receiving;
+            const allLaunched = track.sourcesLaunched >= track.sourcesPlanned;
+            if (allTerminal && allLaunched) {
+                merged.status = jobsList.some((j) => j.status === 'cancelled') && !jobsList.some((j) => j.status === 'running') ? 'cancelled' : 'done';
+                merged.phase = 'done';
+                renderJob(merged);
+                track.finished = true;
+                clearInterval(track.timer);
+                track.timer = null;
+                state.activeJobId = null;
+                $('path-upload-btn').disabled = false;
+                $('job-live-files').innerHTML = '';
+                loadHistory();
+                showSnackbar(`Загрузка завершена: успешно ${merged.success}, ошибок ${merged.failed}, пропущено ${merged.skipped}`);
+                return;
+            }
+            renderJob(merged);
+        } catch (e) { /* временная ошибка сети — повторим на следующем тике */ }
+    };
+    track.timer = setInterval(tick, 1200);
+    tick();
 }
 
 function initFilesTab() {
@@ -1217,10 +1381,12 @@ async function loadHistory() {
 let sxPollTimer = null;
 
 function switchSettingsTab(name) {
-    $('set-tab-app-btn').classList.toggle('active', name === 'app');
-    $('set-tab-sharex-btn').classList.toggle('active', name === 'sharex');
-    $('set-panel-app').hidden = name !== 'app';
-    $('set-panel-sharex').hidden = name !== 'sharex';
+    ['app', 'sharex', 'system'].forEach((key) => {
+        const btn = $(`set-tab-${key}-btn`);
+        const panel = $(`set-panel-${key}`);
+        if (btn) btn.classList.toggle('active', key === name);
+        if (panel) panel.hidden = key !== name;
+    });
 }
 
 async function loadAppSettingsToForm() {
@@ -1289,6 +1455,8 @@ async function refreshSettingsDialog() {
 function openSettingsDialog() {
     switchSettingsTab('app');
     refreshSettingsDialog().then(populateSettingsForms).catch(() => {});
+    loadSystemToForm();
+    loadUpdateStatus(false);
     if (sxPollTimer) clearInterval(sxPollTimer);
     sxPollTimer = setInterval(() => {
         fetch('/api/settings').then((r) => r.json()).then((data) => renderSharexStatus(data.sharex || {})).catch(() => {});
@@ -1384,6 +1552,453 @@ function initSettingsControls() {
     });
 }
 
+
+/* ------------------------------------------------------------------------- */
+/* Вкладка «Система» в настройках: Git-обновление, трей, автозагрузка, ПКМ, LAN */
+/* ------------------------------------------------------------------------- */
+
+function setStatusText(id, text, kind = '') {
+    const el = $(id);
+    if (!el) return;
+    el.textContent = text || '';
+    el.className = 'manual-status' + (kind ? ` ${kind}` : '');
+}
+
+function selectedLanUrl() {
+    const sel = $('lan-url-select');
+    return sel && sel.value ? sel.value : window.location.origin;
+}
+
+function updateLanQrAndLinks() {
+    const url = selectedLanUrl();
+    const key = ($('lan-key-input') && $('lan-key-input').value.trim()) || '';
+    const fullUrl = key ? `${url}/?key=${encodeURIComponent(key)}` : url;
+    const box = $('lan-qr-box');
+    if (box) box.innerHTML = `<img src="/api/system/qr.svg?text=${encodeURIComponent(fullUrl)}" alt="QR-код ссылки на сервер">`;
+    const bat = $('lan-client-bat');
+    if (bat) bat.href = `/api/client/install-client.bat?server=${encodeURIComponent(url)}`;
+}
+
+function applySystemStateToForm(s) {
+    if (!s) return;
+    if ($('sys-autostart-cb')) $('sys-autostart-cb').checked = Boolean(s.autostart);
+    if ($('sys-ctx-cb')) $('sys-ctx-cb').checked = Boolean(s.context_menu);
+    if ($('sys-ctx-server') && document.activeElement !== $('sys-ctx-server')) $('sys-ctx-server').value = s.context_server_url || '';
+    if ($('sys-tray-badge')) {
+        $('sys-tray-badge').textContent = s.tray_running ? 'Трей работает' : 'Сервер без трея';
+        $('sys-tray-badge').className = `chip ${s.tray_running ? 'success' : ''}`;
+    }
+    if ($('lan-access-cb')) $('lan-access-cb').checked = Boolean(s.lan_access);
+    if ($('lan-status-line')) {
+        $('lan-status-line').textContent = s.lan_access
+            ? `Сервер слушает 0.0.0.0 (доступен в локальной сети, порт ${s.port})${s.lan_key_set ? ' · защищён ключом LAN' : ' · без ключа LAN'}`
+            : `Сервер доступен только с этого компьютера (127.0.0.1, порт ${s.port})`;
+    }
+    if ($('lan-key-input')) $('lan-key-input').placeholder = s.lan_key_set ? `Ключ задан (${s.lan_key}) — введите новый или очистите поле и сохраните, чтобы убрать` : 'Пусто — без ключа доступа';
+    const sel = $('lan-url-select');
+    if (sel) {
+        const prev = sel.value;
+        const urls = (s.lan_urls && s.lan_urls.length) ? s.lan_urls : [window.location.origin];
+        sel.innerHTML = urls.map((u) => `<option value="${escapeHtml(u)}">${escapeHtml(u)}</option>`).join('');
+        sel.value = urls.includes(prev) ? prev : (urls.find((u) => !u.includes('127.0.0.1')) || urls[0]);
+    }
+    updateLanQrAndLinks();
+}
+
+async function loadSystemToForm() {
+    try {
+        const r = await fetch('/api/system/status');
+        const d = await r.json();
+        if (d && d.system) applySystemStateToForm(d.system);
+    } catch (e) { /* игнорируем */ }
+}
+
+async function loadUpdateStatus(fetchRemote = false) {
+    try {
+        setStatusText('upd-status', fetchRemote ? 'Проверяю GitHub...' : '');
+        const r = await fetch(`/api/update/status?fetch=${fetchRemote ? '1' : '0'}`);
+        const d = await r.json();
+        const u = (d && d.update) || {};
+        if ($('upd-current')) $('upd-current').textContent = u.short_head ? `Текущий коммит: ${u.short_head} — ${u.subject || ''}` : 'Коммит не определён';
+        const badge = $('upd-badge');
+        if (badge) {
+            if (!u.is_repo) { badge.textContent = 'не git-копия'; badge.className = 'chip'; }
+            else if (fetchRemote && u.behind === 0) { badge.textContent = 'Актуально'; badge.className = 'chip success'; }
+            else if (u.behind > 0) { badge.textContent = `Доступно обновлений: ${u.behind}`; badge.className = 'chip primary'; }
+            else { badge.textContent = `ветка ${u.branch || 'main'}`; badge.className = 'chip'; }
+        }
+        if (u.fetch_error) {
+            setStatusText('upd-status', `Не удалось получить данные с GitHub: ${u.fetch_error}`, 'err');
+        } else if (fetchRemote && $('upd-remote')) {
+            $('upd-remote').textContent = u.behind > 0
+                ? `На GitHub новее: ${(u.remote_head || '').slice(0, 7)} — ${u.remote_subject || ''}${u.requirements_changed ? ' (обновятся зависимости Python)' : ''}`
+                : (u.behind === 0 ? 'У вас последняя версия из GitHub.' : '');
+            setStatusText('upd-status', '');
+        }
+        if (u.pending_scheduled) setStatusText('upd-status', 'Обновление уже стоит в плане после завершения текущих загрузок.', 'ok');
+    } catch (e) {
+        setStatusText('upd-status', `Ошибка проверки обновлений: ${e.message}`, 'err');
+    }
+}
+
+async function waitForServerRestart(messageText) {
+    if (messageText) setStatusText('upd-status', messageText, 'ok');
+    setStatusText('sys-bg-status', 'Сервер перезапускается — страница обновится автоматически...', '');
+    await new Promise((r) => setTimeout(r, 3000));
+    const deadline = Date.now() + 90000;
+    while (Date.now() < deadline) {
+        try {
+            const r = await _nativeFetch('/api/update/ping', { cache: 'no-store' });
+            if (r.ok) {
+                await new Promise((r2) => setTimeout(r2, 800));
+                window.location.reload();
+                return;
+            }
+        } catch (e) { /* сервер ещё не поднялся */ }
+        await new Promise((r) => setTimeout(r, 1200));
+    }
+    setStatusText('sys-bg-status', 'Сервер не ответил за 90 секунд. Проверьте, запущен ли он (ярлык start.bat или иконка в трее).', 'err');
+}
+
+async function applyGitUpdate(force = false, defer = false) {
+    const btn = $('upd-apply-btn');
+    btn.disabled = true;
+    setStatusText('upd-status', 'Получаю изменения с GitHub...');
+    try {
+        const r = await fetch('/api/update/apply', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ restart: true, install_deps: true, force, defer, stash_local: $('upd-stash').checked }),
+        });
+        const d = await r.json();
+        if (!r.ok) {
+            if (d.code === 'jobs_running') {
+                $('upd-status').innerHTML = `<div style="color:var(--md-error); margin-bottom:8px;">${escapeHtml(d.error)}</div>
+                    <div class="actions">
+                        <button type="button" class="btn tonal" data-upd-defer="1">Обновить автоматически после загрузки</button>
+                        <button type="button" class="btn text" data-upd-force="1">Прервать и обновить сейчас</button>
+                    </div>`;
+                return;
+            }
+            setStatusText('upd-status', d.error || `Ошибка HTTP ${r.status}`, 'err');
+            return;
+        }
+        if (d.deferred) {
+            setStatusText('upd-status', d.message, 'ok');
+            showSnackbar('Обновление поставлено в план после завершения загрузок');
+            return;
+        }
+        if (d.restart) {
+            showSnackbar('Обновление применено, сервер перезапускается');
+            waitForServerRestart(d.updated ? 'Обновлено! Перезапускаю сервер и обновляю страницу...' : 'Перезапускаю сервер...');
+        } else {
+            setStatusText('upd-status', d.message || 'Всё уже актуально — перезапуск не нужен.', 'ok');
+            showSnackbar(d.message || 'Актуальная версия');
+            loadUpdateStatus(false);
+        }
+    } catch (e) {
+        setStatusText('upd-status', `Ошибка: ${e.message}`, 'err');
+    } finally {
+        btn.disabled = false;
+    }
+}
+
+async function saveLanSettings(fromSwitch = false) {
+    const lanAccess = $('lan-access-cb').checked;
+    const key = $('lan-key-input').value.trim();
+    setStatusText('lan-status-msg', 'Сохраняю и перезапускаю сервер с новыми сетевыми настройками...');
+    try {
+        const r = await fetch('/api/system/lan', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ lan_access: lanAccess, lan_key: key, restart: true }),
+        });
+        const d = await r.json();
+        if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+        $('lan-key-input').value = '';
+        setStatusText('lan-status-msg', d.message || 'Сохранено — сервер перезапускается.', 'ok');
+        showSnackbar('Настройки сети сохранены — перезапуск сервера');
+        await waitForServerRestart('');
+    } catch (e) {
+        setStatusText('lan-status-msg', e.message, 'err');
+        if (fromSwitch) loadSystemToForm();
+    }
+}
+
+function initSystemControls() {
+    $('set-tab-system-btn').addEventListener('click', () => {
+        switchSettingsTab('system');
+        loadSystemToForm();
+        loadUpdateStatus(false);
+    });
+    $('upd-check-btn').addEventListener('click', () => loadUpdateStatus(true));
+    $('upd-apply-btn').addEventListener('click', () => applyGitUpdate(false, false));
+    $('upd-status').addEventListener('click', (e) => {
+        const deferBtn = e.target.closest('[data-upd-defer]');
+        const forceBtn = e.target.closest('[data-upd-force]');
+        if (deferBtn) applyGitUpdate(false, true);
+        if (forceBtn) applyGitUpdate(true, false);
+    });
+
+    $('sys-autostart-cb').addEventListener('change', async (e) => {
+        try {
+            const r = await fetch('/api/system/autostart', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ enabled: e.target.checked }),
+            });
+            const d = await r.json();
+            if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+            applySystemStateToForm(d.system);
+            setStatusText('sys-bg-status', e.target.checked ? 'Автозагрузка включена: трей запустится при следующем входе в Windows.' : 'Автозагрузка трей-приложения выключена.', 'ok');
+        } catch (err) {
+            e.target.checked = !e.target.checked;
+            setStatusText('sys-bg-status', err.message, 'err');
+        }
+    });
+
+    $('sys-tray-start-btn').addEventListener('click', async () => {
+        if (!confirm('Сейчас запустится фоновый помощник с иконкой в трее (без окна CMD). Он остановит текущий консольный сервер и поднимет свой скрытый сервер. Страница сама переподключится через ~10–15 секунд. Продолжить?')) return;
+        try {
+            setStatusText('sys-bg-status', 'Запускаю фоновый трей-помощник...');
+            const r = await fetch('/api/system/tray/start', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ takeover: true }),
+            });
+            const d = await r.json();
+            if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+            waitForServerRestart('Фоновый помощник перехватывает сервер — переподключаю страницу...');
+        } catch (e) { setStatusText('sys-bg-status', e.message, 'err'); }
+    });
+
+    $('sys-restart-btn').addEventListener('click', async () => {
+        try {
+            const r = await fetch('/api/system/restart', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ force: false }),
+            });
+            const d = await r.json();
+            if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+            waitForServerRestart('Сервер перезапускается...');
+        } catch (e) { setStatusText('sys-bg-status', e.message, 'err'); }
+    });
+
+    $('sys-ctx-cb').addEventListener('change', async (e) => {
+        try {
+            const r = await fetch('/api/system/context-menu', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ enabled: e.target.checked, server_url: $('sys-ctx-server').value.trim() }),
+            });
+            const d = await r.json();
+            if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+            applySystemStateToForm(d.system);
+            setStatusText('sys-ctx-status', e.target.checked
+                ? 'Готово! ПКМ по файлу/папке → «Загрузить через Pixel Photos» (в Windows 11 — в «Показать дополнительные параметры»), а также сразу в верхнем меню «Отправить» → «Pixel Photos».'
+                : 'Пункт удалён из контекстного меню.', 'ok');
+        } catch (err) {
+            e.target.checked = !e.target.checked;
+            setStatusText('sys-ctx-status', err.message, 'err');
+        }
+    });
+
+    $('sys-ctx-server-save').addEventListener('click', async () => {
+        try {
+            const r = await fetch('/api/system/context-config', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ server_url: $('sys-ctx-server').value.trim() }),
+            });
+            const d = await r.json();
+            if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+            applySystemStateToForm(d.system);
+            setStatusText('sys-ctx-status', `Пункт ПКМ будет открывать ${$('sys-ctx-server').value.trim()}`, 'ok');
+        } catch (e) { setStatusText('sys-ctx-status', e.message, 'err'); }
+    });
+
+    $('lan-access-cb').addEventListener('change', (e) => saveLanSettings(true));
+    $('lan-save-btn').addEventListener('click', () => saveLanSettings(false));
+    $('lan-url-select').addEventListener('change', updateLanQrAndLinks);
+    $('lan-key-input').addEventListener('input', updateLanQrAndLinks);
+    $('lan-copy-url-btn').addEventListener('click', async () => {
+        const url = selectedLanUrl();
+        try { await navigator.clipboard.writeText(url); showSnackbar(`Скопировано: ${url}`); }
+        catch (e) { showSnackbar(url); }
+    });
+}
+
+/* ------------------------------------------------------------------------- */
+/* Модальное окно загрузки из контекстного меню ПКМ (?draft=<id>)             */
+/* ------------------------------------------------------------------------- */
+
+const contextTree = new TreeWidget('ctx-tree-host', { hideSyntheticRoot: true });
+let ctxDraftId = null;
+let ctxConsumed = false;
+let ctxPollTimer = null;
+let ctxUploading = false;
+
+contextTree.onChange = (count) => {
+    const btn = $('ctx-upload-btn');
+    if (btn) {
+        btn.disabled = ctxUploading || count === 0;
+        $('ctx-upload-label').textContent = count ? `Загрузить выбранное (${count})` : 'Загрузить выбранное';
+    }
+};
+
+function _snapshotContextFlags() {
+    const flags = {};
+    Object.values(contextTree.nodes).forEach((n) => {
+        if (n.path) flags[n.path] = { checked: Boolean(n.checked), fav: Boolean(n.fav), arc: Boolean(n.arc) };
+        else if (n.type === 'dir') flags['dir:' + n.name] = { expanded: Boolean(n.expanded) };
+    });
+    return flags;
+}
+
+function _applyContextFlags(snapshot) {
+    Object.values(contextTree.nodes).forEach((n) => {
+        if (n.path && snapshot[n.path]) {
+            n.checked = snapshot[n.path].checked;
+            n.fav = snapshot[n.path].fav;
+            n.arc = snapshot[n.path].arc;
+        }
+    });
+}
+
+async function refreshContextDraftTree() {
+    if (!ctxDraftId || ctxConsumed) return;
+    try {
+        const r = await fetch(`/api/context/draft/${ctxDraftId}`);
+        const d = await r.json();
+        if (!r.ok || !d.draft) {
+            $('ctx-info').textContent = (d && d.gone) ? 'Черновик уже закрыт (загрузка начата или отменена).' : (d.error || 'Ошибка загрузки черновика');
+            $('ctx-upload-btn').disabled = true;
+            if (ctxPollTimer) { clearInterval(ctxPollTimer); ctxPollTimer = null; }
+            return;
+        }
+        const draft = d.draft;
+        const snapshot = _snapshotContextFlags();
+        contextTree.setRoots(draft.root.children || [], { source: 'pc', expandDepth: 5, defaultFav: false, defaultArc: false });
+        _applyContextFlags(snapshot);
+        contextTree.render();
+
+        const waitingLan = draft.staging_open || (draft.expected_upload > 0 && draft.processed_upload < draft.expected_upload);
+        if (waitingLan) {
+            const totalText = draft.expected_upload ? ` из ${draft.expected_upload}` : '';
+            $('ctx-info').innerHTML = `<div>${icon('upload', 'sm')}<div>Передаю файлы с вашего компьютера на сервер: готово <b>${draft.processed_upload}${totalText}</b>. Уже переданные видны в дереве ниже — можно не дожидаться окончания и запускать выбранные.</div></div>`;
+            if (!ctxPollTimer) ctxPollTimer = setInterval(refreshContextDraftTree, 1500);
+        } else {
+            if (ctxPollTimer) { clearInterval(ctxPollTimer); ctxPollTimer = null; }
+            const errText = draft.errors && draft.errors.length ? ` Не удалось передать: ${draft.errors.join(', ')}.` : '';
+            $('ctx-info').innerHTML = `<div>${icon('check', 'sm')}<div>Всё готово: файлов в дереве <b>${draft.file_count}</b>. Отметьте нужные галочками, при желании «★» / «Архив», и нажмите «Загрузить выбранное».${escapeHtml(errText)}</div></div>`;
+        }
+    } catch (e) {
+        $('ctx-info').textContent = `Ошибка связи: ${e.message}`;
+    }
+}
+
+function closeContextDialog(cancelDraft = true) {
+    if (ctxPollTimer) { clearInterval(ctxPollTimer); ctxPollTimer = null; }
+    const dlg = $('context-upload-dialog');
+    if (dlg && dlg.open) dlg.close();
+    if (cancelDraft && ctxDraftId && !ctxConsumed) {
+        fetch(`/api/context/draft/${ctxDraftId}/cancel`, { method: 'POST' }).catch(() => {});
+    }
+    ctxDraftId = null;
+}
+
+async function openContextDraft(did) {
+    if (!requireAuth()) return;
+    ctxDraftId = did;
+    ctxConsumed = false;
+    ctxUploading = false;
+    $('ctx-status').textContent = '';
+    $('ctx-info').textContent = 'Загружаю список выбранных файлов...';
+    if ($('ctx-workers').value) $('ctx-workers').value = $('pc-workers').value || '3';
+    if ($('ctx-album-mode').value !== 'single') $('ctx-album-name').disabled = true;
+    const dlg = $('context-upload-dialog');
+    if (!dlg.open) dlg.showModal();
+    await refreshContextDraftTree();
+    if (ctxPollTimer === null) {
+        // На случай, если сервер ещё не закрыл staging (первый ответ пришёл до expect)
+        ctxPollTimer = setInterval(refreshContextDraftTree, 2000);
+    }
+}
+
+async function uploadContextDraft() {
+    if (!ctxDraftId || ctxConsumed || ctxUploading) return;
+    if (!requireAuth()) return;
+    const selected = contextTree.getSelectedFiles();
+    if (!selected.length) { setStatusText('ctx-status', 'Отметьте хотя бы один файл галочкой в дереве.', 'err'); return; }
+
+    const albumMode = $('ctx-album-mode').value;
+    const albumInput = $('ctx-album-name').value.trim();
+    const items = selected.map((n) => {
+        let albumName = '';
+        if (albumMode === 'single') albumName = albumInput || 'Files';
+        else if (albumMode === 'per_folder') albumName = n.albumHint || albumInput || 'Files';
+        return { path: n.path, archive: Boolean(n.arc), favorite: Boolean(n.fav), album_name: albumName };
+    });
+
+    ctxUploading = true;
+    $('ctx-upload-btn').disabled = true;
+    setStatusText('ctx-status', 'Запускаю загрузку...');
+    try {
+        const r = await fetch(`/api/context/draft/${ctxDraftId}/start`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                items, album_mode: albumMode, album_name: albumInput || 'Files',
+                workers: parseInt($('ctx-workers').value, 10) || 3,
+                skip_uploaded: $('ctx-skip').checked,
+            }),
+        });
+        const d = await r.json();
+        if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+        ctxConsumed = true;
+        if (ctxPollTimer) { clearInterval(ctxPollTimer); ctxPollTimer = null; }
+        closeContextDialog(false);
+        ctxDraftId = null;
+        state.activeJobId = d.job.id;
+        $('job-card').hidden = false;
+        $('job-title').textContent = 'Загрузка через Pixel Photos (пункт ПКМ)';
+        $('job-sub').textContent = `Файлов в очереди: ${d.job.total} · потоков: ${d.job.workers}`;
+        $('job-albums').innerHTML = '';
+        $('job-chip-albums').hidden = true;
+        $('job-results').innerHTML = '';
+        $('job-card').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        startJobPolling(d.job.id);
+        showSnackbar('Загрузка запущена');
+    } catch (e) {
+        setStatusText('ctx-status', e.message, 'err');
+        ctxUploading = false;
+        $('ctx-upload-btn').disabled = contextTree.getSelectedFiles().length === 0;
+    }
+}
+
+function initContextDialogControls() {
+    $('ctx-close-btn').addEventListener('click', () => closeContextDialog(true));
+    $('ctx-cancel-btn').addEventListener('click', () => closeContextDialog(true));
+    $('context-upload-dialog').addEventListener('cancel', (e) => { e.preventDefault(); closeContextDialog(true); });
+    $('ctx-upload-btn').addEventListener('click', uploadContextDraft);
+    $('ctx-album-mode').addEventListener('change', () => {
+        const single = $('ctx-album-mode').value === 'single';
+        $('ctx-album-name').disabled = !single;
+        $('ctx-album-name').placeholder = single ? 'Например Из проводника' : 'По имени папки';
+    });
+    $('lan-key-enter-btn').addEventListener('click', submitLanKeyFromDialog);
+    $('lan-key-enter-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') submitLanKeyFromDialog(); });
+}
+
+async function submitLanKeyFromDialog() {
+    const key = $('lan-key-enter-input').value.trim();
+    if (!key) { $('lan-key-enter-error').textContent = 'Введите ключ'; return; }
+    localStorage.setItem('pixel-photos-lan-key', key);
+    const r = await _nativeFetch('/api/auth/status', { headers: { 'X-LAN-Key': key } });
+    if (r.ok) {
+        $('lan-key-dialog').close();
+        $('lan-key-enter-input').value = '';
+        showSnackbar('Ключ принят — подключаемся');
+        refreshAuth();
+    } else {
+        localStorage.removeItem('pixel-photos-lan-key');
+        $('lan-key-enter-error').textContent = 'Неверный ключ — попробуйте ещё раз';
+    }
+}
+
 /* ------------------------------------------------------------------------- */
 /* Инициализация                                                             */
 /* ------------------------------------------------------------------------- */
@@ -1394,6 +2009,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     initFilesTab();
     initTreeControlsPc();
     initSettingsControls();
+    initSystemControls();
+    initContextDialogControls();
     loadAppSettingsToForm();
 
     $('theme-toggle-btn').addEventListener('click', () => {
@@ -1441,7 +2058,20 @@ document.addEventListener('DOMContentLoaded', async () => {
     await loadHistory();
 
     const params = new URLSearchParams(window.location.search);
+    const urlLanKey = params.get('key');
+    if (urlLanKey) {
+        localStorage.setItem('pixel-photos-lan-key', urlLanKey);
+        params.delete('key');
+        const cleanQuery = params.toString();
+        window.history.replaceState({}, '', window.location.pathname + (cleanQuery ? '?' + cleanQuery : '') + window.location.hash);
+        await refreshAuth();
+    }
     if (params.get('login') === '1') openLoginDialog();
+    const draftParam = params.get('draft');
+    if (draftParam) {
+        window.history.replaceState({}, '', window.location.pathname);
+        openContextDraft(draftParam);
+    }
 
     if (auth && auth.browser && ['starting', 'waiting', 'exchanging'].includes(auth.browser.state)) {
         openLoginDialog();
