@@ -199,6 +199,10 @@ class Bridge:
         self.settle_seconds = float(config.get("settle_seconds") or 2.0)
         self.start_after = float(config.get("start_after") or 0)
         self.sync_existing = bool(config.get("sync_existing", False))
+        self.server_app_path = config.get("server_app_path") or ""
+        self.server_python = config.get("server_python") or sys.executable
+        self._last_server_check = 0.0
+        self._server_started = False
 
         state = load_json(STATE_PATH, {})
         self.processed = state.get("processed", {})
@@ -319,13 +323,43 @@ class Bridge:
             log(f"ERR ({attempts}): {os.path.basename(path)}: {exc} (повтор через {int(backoff)}s)")
             self.save_state()
 
+    def ensure_local_server(self) -> None:
+        """Если сервер локальный (127.0.0.1) и не отвечает — запускает локальный app.py."""
+        lowered = self.server.lower()
+        if not ("127.0.0.1" in lowered or "localhost" in lowered):
+            return
+        now = time.time()
+        if now - self._last_server_check < 20:
+            return
+        self._last_server_check = now
+        if server_http_ok(self.server, timeout=3):
+            return
+        if not self.server_app_path or not Path(self.server_app_path).exists():
+            return
+        log("Локальный сервер Pixel Photos не отвечает — запускаю его в фоне...")
+        try:
+            app_path = str(Path(self.server_app_path).resolve())
+            workdir = str(Path(app_path).parent)
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            subprocess.Popen(
+                [self.server_python or sys.executable, app_path],
+                cwd=workdir,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creationflags,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log(f"Не удалось запустить локальный сервер: {exc}")
+
     def run(self) -> None:
         PID_PATH.parent.mkdir(parents=True, exist_ok=True)
         PID_PATH.write_text(str(os.getpid()), encoding="ascii")
         log(f"ShareX Bridge запущен: папка={self.watch_folder}, сервер={self.server}, альбом={self.album_name or '-'}")
         try:
             self.write_status()
+            self.ensure_local_server()
             while True:
+                self.ensure_local_server()
                 for path, size, mtime in self.scan_files():
                     if self.is_candidate(path, size, mtime) and self.is_stable(path, size):
                         self.process_file(path, size, mtime)
@@ -347,6 +381,15 @@ class Bridge:
 # ---------------------------------------------------------------------------
 # PID / процессы / автозапуск Windows
 # ---------------------------------------------------------------------------
+
+def server_http_ok(server_url: str, timeout: int = 3) -> bool:
+    from urllib import request as urlrequest
+    try:
+        with urlrequest.urlopen(server_url.rstrip("/") + "/api/auth/status", timeout=timeout) as response:
+            return response.status == 200
+    except Exception:  # noqa: BLE001
+        return False
+
 
 def process_alive(pid: int) -> bool:
     if pid <= 0:
@@ -444,6 +487,12 @@ def install(args) -> int:
     watch_folder = args.folder or str(find_sharex_screenshots_dir())
     existing_cfg = load_json(CONFIG_PATH, {})
 
+    # Пути к app.py и venv-python — чтобы bridge мог сам поднять локальный сервер после перезагрузки
+    project_root = Path(__file__).resolve().parents[2]
+    server_app_path = existing_cfg.get("server_app_path") or str(project_root / "app.py")
+    default_venv_py = project_root / "venv" / "Scripts" / "python.exe"
+    server_python = existing_cfg.get("server_python") or (str(default_venv_py) if default_venv_py.exists() else sys.executable)
+
     config = {
         "server": server,
         "watch_folder": watch_folder,
@@ -455,6 +504,8 @@ def install(args) -> int:
         # По умолчанию старые скриншоты не заливаем — только новые после включения
         "start_after": 0 if args.sync_existing else time.time(),
         "sync_existing": bool(args.sync_existing),
+        "server_app_path": server_app_path,
+        "server_python": server_python,
     }
     save_json_atomic(CONFIG_PATH, config)
 
