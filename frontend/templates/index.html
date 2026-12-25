@@ -119,6 +119,7 @@
                                 <input type="text" id="pc-path" class="input with-icon" placeholder="D:\Фото\2025" autocomplete="off" spellcheck="false">
                             </div>
                             <button class="btn tonal" id="pc-pick-btn" type="button"><svg class="icon sm"><use href="#i-folder"/></svg>Выбрать папку</button>
+                            <button class="btn tonal" id="pc-pick-file-btn" type="button">Выбрать файл</button>
                         </div>
                         <div class="field-hint">Файлы читаются напрямую с диска и отправляются в Google Photos — без копирования через браузер.</div>
                     </div>
@@ -294,6 +295,25 @@
                 </div>
                 <div id="history-list" class="result-list"></div>
             </section>
+
+            <!-- ShareX -->
+            <details class="card sharex-card">
+                <summary>
+                    <span>ShareX — загрузка скриншотов прямо в Google Photos</span>
+                    <span class="chip">.sxcu</span>
+                </summary>
+                <div class="sharex-body">
+                    <ol class="manual-steps">
+                        <li>Нажмите «Скачать .sxcu» и запустите скачанный файл — ShareX предложит импортировать Custom Uploader. Подтвердите.</li>
+                        <li>В ShareX: <b>Destinations → Image uploader / File uploader → Custom uploader</b>, в списке Custom uploader выберите <b>Pixel Photos</b> (или настройте конкретную горячую клавишу в Hotkey settings).</li>
+                        <li>Альтернатива для автоматической установки без кликов: запустите <code>integrations/sharex/install_sharex.bat</code> из папки проекта.</li>
+                    </ol>
+                    <div class="actions">
+                        <a class="btn tonal" href="/api/sharex/custom-uploader.sxcu" download="Pixel-Photos.sxcu">Скачать .sxcu</a>
+                        <span class="field-hint">Ссылка <code>photos.google.com/photo/...</code> копируется в буфер и открывается в вашем аккаунте (не публичная ссылка). Сервер должен быть доступен с ПК, где стоит ShareX.</span>
+                    </div>
+                </div>
+            </details>
         </main>
 
         <footer class="footer">

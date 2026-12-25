@@ -18,9 +18,10 @@ Google Photos с моделью устройства `Pixel XL` и `quality = or
 ## Возможности
 
 - **Три источника загрузки**
-  - **Папка на ПК** — путь вручную или кнопка **«Выбрать папку»** с нативным окном Windows
+  - **Папка на ПК** — путь вручную или кнопки **«Выбрать папку»** / **«Выбрать файл»** с нативным окном Windows
     (Explorer-диалог через PowerShell/WinForms). Подпапки, фильтр «Все медиа / Только фото /
-    Только видео», пропуск уже загруженных.
+    Только видео», пропуск уже загруженных. Для больших видео это лучший вариант: файл читается
+    с диска без копирования через браузер.
   - **Файлы** — drag & drop или выбор файлов через браузер; можно указать альбом,
     архив/избранное. Исходная дата изменения файла сохраняется.
   - **ZIP-архив** — кнопка **«Выбрать ZIP»** (нативное окно Windows) или путь вручную.
@@ -116,6 +117,62 @@ python app.py
    медиафайлы встанут в очередь, временная папка удалится после завершения задания.
 5. Прогресс, альбомы и результаты видны в карточке задания; ниже — история.
 
+### Большие видео
+
+- Лимит загрузки через браузер в приложении — **32 ГБ** (Google Photos принимает видео до ~20 ГБ).
+  При превышении сервер вернёт понятную JSON-ошибку `413`, а не `500`.
+- Таймаут загрузчика увеличен до 30 минут на запрос, плюс автоповторы при обрывах.
+- Если видео очень большое или плохо идёт через drag & drop — загружайте по пути с диска во вкладке
+  **«Папка на ПК»** (кнопка **«Выбрать файл»**): файл не копируется в папку Temp и сразу уходит в Google.
+
+---
+
+## Интеграция с ShareX
+
+Интеграция использует штатный механизм ShareX **Custom Uploader** (`.sxcu`): скриншоты или файлы
+уходят в ваш Google Photos в оригинальном качестве без расхода места, а в буфер копируется ссылка
+`https://photos.google.com/photo/...`. Ссылка открывается в вашем аккаунте (не публичная ссылка).
+
+### Способ 1 — через браузер (для любой машины)
+
+1. Откройте веб-приложение на том ПК, где стоит ShareX (можно открыть по сети: `http://IP-сервера:5000`).
+2. Внизу страницы раскройте карточку **«ShareX»** и нажмите **«Скачать .sxcu»**. Конфиг скачается уже
+   с правильным адресом сервера (`RequestURL`).
+3. Запустите скачанный файл `Pixel-Photos.sxcu` — ShareX предложит импортировать Custom Uploader,
+   нажмите «Да».
+4. В ShareX: **Destinations → Image uploader** (и/или **File uploader**) → выберите **Custom uploader**.
+   В списке Custom uploader выберите **Pixel Photos**.
+5. Теперь скриншоты по горячим клавишам будут уходить в Google Photos.
+
+### Способ 2 — автоматический установщик (Windows)
+
+Из папки `integrations/sharex/`:
+
+- Двойной клик по **`install_sharex.bat`** — спросит адрес сервера (Enter = `http://127.0.0.1:5000`),
+  сделает резервную копию `UploadersConfig.json`, добавит Custom Uploader в ShareX и перезапустит его.
+- Из командной строки:
+
+  ```bat
+  rem Установка на локальный сервер
+  integrations\sharex\install_sharex.bat --yes
+
+  rem Если сервер на другой машине в сети
+  integrations\sharex\install_sharex.bat --server http://192.168.1.50:5000 --album "ShareX" --yes
+
+  rem Добавлять скриншоты в архив / избранное
+  integrations\sharex\install_sharex.bat --archive --favorite --yes
+
+  rem Удалить интеграцию из ShareX
+  integrations\sharex\install_sharex.bat --uninstall --yes
+  ```
+
+Установщик не меняет ваши загрузчики Imgur/Dropbox по умолчанию — он только добавляет `Pixel Photos`
+в список Custom uploader. Бэкапы `UploadersConfig.json` сохраняются рядом (`UploadersConfig.json.bak-pixel-photos-*`).
+
+> **Если сервер и ShareX на разных ПК:** на ПК с сервером запустите приложение с доступом из сети:
+> `set GP_HOST=0.0.0.0 && python app.py` (или задайте `GP_HOST=0.0.0.0` в системных переменных перед запуском
+> `start.bat`) и разрешите порт 5000 в брандмауэре Windows. Делайте это только в доверенной локальной сети.
+
 ---
 
 ## Проверка из консоли
@@ -148,6 +205,7 @@ venv\Scripts\python.exe -m unittest discover -s tests -v
 │   │   ├── browser_login.py     # вход через Chrome (Playwright) + EmbeddedSetup
 │   │   ├── google_auth.py       # oauth_token -> master token -> auth_data
 │   │   ├── uploader.py          # обёртка над gpmc: повторы, архив/избранное, альбомы
+│   │   ├── sharex_config.py     # генератор конфигурации ShareX Custom Uploader (.sxcu)
 │   │   ├── jobs.py              # многопоточная очередь, сканер, журнал SQLite
 │   │   └── legacy_uploader.py   # старый самописный загрузчик (архив)
 │   └── utils/
@@ -157,10 +215,11 @@ venv\Scripts\python.exe -m unittest discover -s tests -v
 │   ├── templates/index.html     # Material Design 3 разметка
 │   └── static/app.css, app.js   # собственная тема и логика
 ├── tools/                       # запасные способы добычи auth_data (телефон/эмулятор)
+├── integrations/sharex/         # ShareX: Pixel Photos.sxcu + install_sharex.bat/.py
 ├── docs/
 │   ├── AUTH_DATA_CAPTURE.md     # запасные способы (если браузер не подошёл)
 │   └── screenshots/             # скриншоты для README
-├── tests/                       # unittest: 28 тестов
+├── tests/                       # unittest: 34 теста
 ├── data/                        # auth_data.txt, tokens.json, history.db (не коммитить)
 ├── logs/                        # app.log, failed_skipped_files.log (не коммитить)
 ├── requirements.txt

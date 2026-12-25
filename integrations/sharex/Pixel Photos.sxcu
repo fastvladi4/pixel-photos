@@ -1,0 +1,15 @@
+{
+  "Version": "18.0.1",
+  "Name": "Pixel Photos",
+  "DestinationType": "ImageUploader, FileUploader",
+  "RequestMethod": "POST",
+  "RequestURL": "http://127.0.0.1:5000/api/upload",
+  "Body": "MultipartFormData",
+  "Arguments": {
+    "archive": "false",
+    "favorite": "false"
+  },
+  "FileFormName": "file",
+  "URL": "{json:url}",
+  "ErrorMessage": "{json:error}"
+}

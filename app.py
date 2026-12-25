@@ -8,6 +8,7 @@ mitmproxy не требуются.
 """
 
 import base64
+import json
 import logging
 import os
 import shutil
@@ -19,7 +20,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import List
 
-from flask import Flask, jsonify, redirect, render_template, request
+from flask import Flask, Response, jsonify, redirect, render_template, request
+from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 
 from backend.core.auth_manager import AuthManager
 from backend.core.browser_login import BrowserLoginManager
@@ -30,6 +32,7 @@ from backend.core.google_auth import (
     validate_photos_credential,
 )
 from backend.core.jobs import JobManager, Ledger, scan_media_paths
+from backend.core.sharex_config import build_custom_uploader
 from backend.core.uploader import GooglePhotosUploader
 from backend.utils.file_utils import (
     IMAGE_EXTENSIONS,
@@ -60,7 +63,18 @@ app = Flask(
     static_folder=str(BASE_DIR / "frontend" / "static"),
 )
 app.config["SECRET_KEY"] = os.urandom(24)
-app.config["MAX_CONTENT_LENGTH"] = 4 * 1024 * 1024 * 1024  # 4 GB на файл через браузер
+app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024 * 1024  # 32 ГБ (больше лимита Google Photos на видео ~20 ГБ)
+
+
+@app.errorhandler(RequestEntityTooLarge)
+def handle_entity_too_large(error):
+    """Возвращает понятную JSON-ошибку 413 вместо HTML/500."""
+    return jsonify({
+        "error": (
+            "Файл больше 32 ГБ — это лимит веб-сервера приложения, а не Google Photos. "
+            "Для больших видео используйте вкладку «Папка на ПК» (загрузка по пути с диска без браузера)."
+        )
+    }), 413
 
 auth_manager: AuthManager = None
 uploader: GooglePhotosUploader = None
@@ -77,7 +91,7 @@ def init_services() -> bool:
             credentials_file=str(DATA_DIR / "credentials.json"),
             auth_data_file=str(DATA_DIR / "auth_data.txt"),
         )
-        uploader = GooglePhotosUploader(auth_manager, timeout=120)
+        uploader = GooglePhotosUploader(auth_manager, timeout=1800)
         ledger = Ledger(str(DATA_DIR / "history.db"))
         jobs = JobManager(uploader, ledger)
         browser_login = BrowserLoginManager(auth_manager)
@@ -193,6 +207,13 @@ def logout():
 # Загрузка файлов из браузера
 # ---------------------------------------------------------------------------
 
+def _photo_url(media_key) -> str:
+    """Ссылка на фото в библиотеке Google Photos (открывается в аккаунте владельца)."""
+    if not media_key:
+        return ""
+    return "https://photos.google.com/photo/" + str(media_key)
+
+
 def _safe_original_name(raw_name: str) -> str:
     name = os.path.basename((raw_name or "").replace("\\", "/")).strip()
     name = name.replace("\x00", "")
@@ -260,8 +281,11 @@ def upload_single():
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("Не удалось добавить файл в альбом «%s»: %s", album_name, exc)
                     result.setdefault("warnings", []).append(f"Альбом: {exc}")
-            return jsonify({"success": True, "message": f"Файл {result['file_name']} загружен", **result})
+            return jsonify({"success": True, "message": f"Файл {result['file_name']} загружен", "url": _photo_url(result.get("media_key")), **result})
         return jsonify({"success": False, "error": result.get("error", "Не удалось загрузить файл"), **result}), 500
+    except HTTPException:
+        # 413 и другие HTTP-ошибки обрабатываются Flask (errorhandler), а не превращаются в 500
+        raise
     except Exception as exc:  # noqa: BLE001
         logger.exception("Ошибка загрузки файла")
         return jsonify({"error": str(exc)}), 500
@@ -380,8 +404,7 @@ def cancel_job(job_id: str):
 def _run_native_dialog(kind: str) -> str:
     """Открывает нативное окно Windows (PowerShell + WinForms) и возвращает выбранный путь.
 
-    tkinter не используется: в некоторых сборках Python у него не находится Tcl/Tk.
-    PowerShell есть в Windows из коробки; диалог показывается поверх окон (TopMost).
+    Поддерживаются kind='folder' (папка), kind='zip' (ZIP-архив), kind='media' (фото/видео).
     """
     if kind == "folder":
         dialog_code = """
@@ -390,6 +413,16 @@ $dialog.Description = 'Выберите папку для загрузки'
 $dialog.ShowNewFolderButton = $false
 $result = $dialog.ShowDialog($form)
 if ($result -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dialog.SelectedPath }
+"""
+    elif kind == "media":
+        dialog_code = """
+$dialog = New-Object System.Windows.Forms.OpenFileDialog
+$dialog.Title = 'Выберите фото или видео'
+$filterItems = '*.jpg;*.jpeg;*.png;*.gif;*.bmp;*.webp;*.heic;*.heif;*.mp4;*.mov;*.m4v;*.mkv;*.avi;*.3gp'
+$dialog.Filter = 'Медиафайлы (' + $filterItems + ')|' + $filterItems + '|Все файлы (*.*)|*.*'
+$dialog.Multiselect = $false
+$result = $dialog.ShowDialog($form)
+if ($result -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dialog.FileName }
 """
     else:
         dialog_code = """
@@ -447,6 +480,33 @@ def dialog_select_zip():
     except Exception as exc:  # noqa: BLE001
         logger.exception("Ошибка открытия диалога выбора ZIP")
         return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/dialog/select-file", methods=["POST"])
+def dialog_select_file():
+    try:
+        path = _run_native_dialog("media")
+        if not path:
+            return jsonify({"success": False, "cancelled": True})
+        return jsonify({"success": True, "path": path})
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Ошибка открытия диалога выбора файла")
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/sharex/custom-uploader.sxcu", methods=["GET"])
+def sharex_custom_uploader():
+    """Готовый конфиг Custom Uploader (.sxcu) для ShareX с учётом адреса этого сервера."""
+    server = (request.args.get("server") or request.url_root.rstrip("/")).strip()
+    album = request.args.get("album") or ""
+    archive = request.args.get("archive", "0").lower() in ("1", "true", "on")
+    favorite = request.args.get("favorite", "0").lower() in ("1", "true", "on")
+    config = build_custom_uploader(server, album=album, archive=archive, favorite=favorite)
+    return Response(
+        json.dumps(config, ensure_ascii=False, indent=2),
+        mimetype="application/json",
+        headers={"Content-Disposition": "attachment; filename=Pixel-Photos.sxcu"},
+    )
 
 
 # ---------------------------------------------------------------------------

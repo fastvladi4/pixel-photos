@@ -521,6 +521,10 @@ function pickFolder() {
     return pickNativePath('/api/dialog/select-folder', 'pc-path', 'pc-pick-btn', 'Открываю окно...');
 }
 
+function pickMediaFile() {
+    return pickNativePath('/api/dialog/select-file', 'pc-path', 'pc-pick-file-btn', 'Открываю окно...');
+}
+
 function pickZip() {
     return pickNativePath('/api/dialog/select-zip', 'zip-path', 'zip-pick-btn', 'Открываю окно...');
 }
@@ -839,6 +843,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         localStorage.setItem('pixel-photos-theme', next);
     });
     $('pc-pick-btn').addEventListener('click', pickFolder);
+    $('pc-pick-file-btn').addEventListener('click', pickMediaFile);
     $('zip-pick-btn').addEventListener('click', pickZip);
     $('zip-upload-btn').addEventListener('click', uploadZip);
     $('scan-btn').addEventListener('click', scanPath);
