@@ -1,0 +1,330 @@
+"""
+Загрузчик Google Photos (режим Pixel XL, безлимит original quality).
+
+Использует библиотеку gpmc (https://github.com/xob0t/gpmc) — открытый клиент
+внутреннего мобильного API Google Photos. Наш класс добавляет:
+  * потокобезопасные клиенты gpmc (по одному на поток — для многопоточной загрузки);
+  * опциональное добавление в архив («скрытые») и в избранное;
+  * работу с альбомами (создание и добавление в существующий альбом).
+"""
+
+import logging
+import os
+import re
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+from gpmc import Client
+from gpmc import utils as gpmc_utils
+
+from .auth_manager import AuthManager
+from ..utils.file_utils import get_sha1_hash
+
+logger = logging.getLogger(__name__)
+
+ALBUM_LIMIT = 20000
+ALBUM_BATCH_SIZE = 500
+UPLOAD_ATTEMPTS = 3
+
+# gpmc при ошибке загрузки одного файла НЕ выбрасывает исключение наружу:
+# пишет ERROR в логгер "rich" и возвращает пустой словарь {}. Перехватываем
+# текст ошибки, чтобы показать реальную причину и повторить загрузку.
+_LAST_GPMC_ERRORS: Dict[str, str] = {}
+_GPMC_ERR_LOCK = threading.Lock()
+_GPMC_CAPTURE_INSTALLED = False
+_TRANSIENT_MARKERS = (
+    "connection aborted", "remotedisconnected", "connection reset", "connectionreset",
+    "timed out", "timeout", "temporarily", "try again", "chunkedencodingerror",
+    "protocolerror", "ssleoferror", "eof occurred", "broken pipe", "connection refused",
+    "bad gateway", "service unavailable", "too many requests",
+    " 429 ", " 500 ", " 502 ", " 503 ", " 504 ",
+)
+
+
+class _GpmcErrorCapture(logging.Handler):
+    _RE = re.compile(r"Error uploading file (.+?): (.+)$")
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            message = record.getMessage()
+        except Exception:  # noqa: BLE001
+            return
+        match = self._RE.search(message)
+        if not match:
+            return
+        path = os.path.abspath(match.group(1).strip())
+        with _GPMC_ERR_LOCK:
+            _LAST_GPMC_ERRORS[path] = match.group(2).strip()
+
+
+def _install_gpmc_error_capture() -> None:
+    global _GPMC_CAPTURE_INSTALLED
+    if _GPMC_CAPTURE_INSTALLED:
+        return
+    handler = _GpmcErrorCapture(level=logging.ERROR)
+    for name in ("rich", "gpmc"):
+        logging.getLogger(name).addHandler(handler)
+    _GPMC_CAPTURE_INSTALLED = True
+
+
+def _is_transient_error(text: Optional[str]) -> bool:
+    if not text:
+        return True
+    lowered = f" {text.lower()} "
+    return any(marker in lowered for marker in _TRANSIENT_MARKERS)
+
+
+class UploadError(Exception):
+    pass
+
+
+class GooglePhotosUploader:
+    """Обёртка над gpmc.Client с поддержкой многопоточности и альбомов."""
+
+    def __init__(self, auth_manager: AuthManager, timeout: int = 120):
+        self.auth_manager = auth_manager
+        self.timeout = timeout
+        self._local = threading.local()
+        self._generation = 0
+        self._gen_lock = threading.Lock()
+
+    def reset_client(self) -> None:
+        with self._gen_lock:
+            self._generation += 1
+
+    def _get_client(self) -> Client:
+        auth_data = self.auth_manager.get_auth_data()
+        if not auth_data:
+            raise UploadError(
+                "Нет авторизации. Войдите через Google в приложении (кнопка «Войти через Google»)."
+            )
+        generation = self._generation
+        cached = getattr(self._local, "client", None)
+        if (
+            cached is None
+            or getattr(self._local, "auth_data", None) != auth_data
+            or getattr(self._local, "generation", None) != generation
+        ):
+            logger.info("Создаю gpmc.Client для потока %s", threading.current_thread().name)
+            cached = Client(auth_data=auth_data, timeout=self.timeout, log_level="WARNING")
+            self._local.client = cached
+            self._local.auth_data = auth_data
+            self._local.generation = generation
+        return cached
+
+    @staticmethod
+    def dedup_key_for_file(file_path: str) -> str:
+        """URL-safe base64 от SHA-1 файла — dedup key для архива/избранного."""
+        _, sha1_b64 = get_sha1_hash(file_path)
+        return gpmc_utils.urlsafe_base64(sha1_b64)
+
+    def upload_media(
+        self,
+        file_path: str,
+        folder_name: str = "Pictures",
+        use_quota: bool = False,
+        saver: bool = False,
+        force_upload: bool = False,
+        archive: bool = False,
+        favorite: bool = False,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
+        """Загружает один файл. Возвращает словарь результата."""
+        abs_path = os.path.abspath(file_path)
+        file_name = os.path.basename(abs_path)
+        if not os.path.isfile(abs_path):
+            return {"success": False, "file_name": file_name, "error": f"Файл не найден: {abs_path}"}
+        if os.path.getsize(abs_path) == 0:
+            return {"success": False, "file_name": file_name, "error": "Файл пустой (0 байт) — загружать нечего"}
+
+        _install_gpmc_error_capture()
+        media_key = None
+        last_error: Optional[str] = None
+        attempts = 0
+
+        for attempt in range(1, UPLOAD_ATTEMPTS + 1):
+            attempts = attempt
+            with _GPMC_ERR_LOCK:
+                _LAST_GPMC_ERRORS.pop(abs_path, None)
+            result = None
+            last_error = None
+            try:
+                client = self._get_client()
+                logger.info("Загрузка через gpmc: %s (%s байт), попытка %s/%s",
+                            abs_path, os.path.getsize(abs_path), attempt, UPLOAD_ATTEMPTS)
+                result = client.upload(
+                    target=abs_path,
+                    use_quota=use_quota,
+                    saver=saver,
+                    recursive=False,
+                    show_progress=False,
+                    threads=1,
+                    force_upload=force_upload,
+                    progress_callback=progress_callback,
+                )
+            except UploadError as exc:
+                logger.error("Ошибка загрузки %s: %s", file_name, exc)
+                return {"success": False, "file_name": file_name, "error": str(exc)}
+            except Exception as exc:  # noqa: BLE001
+                last_error = f"{type(exc).__name__}: {exc}"
+                logger.warning("Исключение gpmc при загрузке %s: %s", file_name, last_error)
+
+            with _GPMC_ERR_LOCK:
+                captured_error = _LAST_GPMC_ERRORS.pop(abs_path, None)
+            if captured_error:
+                last_error = captured_error
+
+            if isinstance(result, dict) and result:
+                posix_key = Path(abs_path).as_posix()
+                media_key = result.get(posix_key) or result.get(abs_path) or next(iter(result.values()), None)
+            if media_key:
+                break
+
+            # gpmc вернул пустой результат — повторяем только при похожей на
+            # временную сетевой/серверной ошибке (обрыв соединения, 429, 5xx).
+            if attempt < UPLOAD_ATTEMPTS and _is_transient_error(last_error):
+                logger.warning(
+                    "Попытка %s/%s загрузить %s не удалась (%s) — повторяю через %s с",
+                    attempt, UPLOAD_ATTEMPTS, file_name, last_error or "gpmc вернул пустой ответ", attempt * 2,
+                )
+                time.sleep(attempt * 2)
+                continue
+            break
+
+        if not media_key:
+            reason = last_error or "gpmc вернул пустой результат"
+            suffix = f" (после {attempts} попыток)" if attempts > 1 else ""
+            logger.error("Не удалось загрузить %s: %s%s", file_name, reason, suffix)
+            return {
+                "success": False,
+                "file_name": file_name,
+                "error": f"Не удалось загрузить файл: {reason}{suffix}",
+            }
+
+        response: Dict[str, Any] = {
+            "success": True,
+            "file_name": file_name,
+            "media_key": media_key,
+            "file_id_hex": media_key,  # совместимость с полем журнала
+            "file_size": os.path.getsize(abs_path),
+            "path": abs_path,
+            "archived": False,
+            "favorited": False,
+            "warnings": [],
+        }
+
+        if archive or favorite:
+            try:
+                dedup_key = self.dedup_key_for_file(abs_path)
+            except Exception as exc:  # noqa: BLE001
+                response["warnings"].append(f"Не удалось вычислить SHA-1 для архива/избранного: {exc}")
+                dedup_key = None
+            if dedup_key:
+                if favorite:
+                    try:
+                        client.api.set_favorite(dedup_key, True)
+                        response["favorited"] = True
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Не удалось добавить %s в избранное: %s", file_name, exc)
+                        response["warnings"].append(f"Избранное: {exc}")
+                if archive:
+                    try:
+                        client.api.set_archived([dedup_key], True)
+                        response["archived"] = True
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Не удалось добавить %s в архив: %s", file_name, exc)
+                        response["warnings"].append(f"Архив: {exc}")
+
+        logger.info(
+            "Загружено: %s -> media_key=%s%s%s",
+            file_name, media_key,
+            " [архив]" if response["archived"] else "",
+            " [избранное]" if response["favorited"] else "",
+        )
+        return response
+
+    # ------------------------------------------------------------------
+    # Альбомы
+    # ------------------------------------------------------------------
+
+    def add_media_to_album_group(
+        self,
+        album_name: str,
+        media_keys: List[str],
+        existing_album_key: Optional[str] = None,
+        fallback_media_keys: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Создаёт альбом (или добавляет в существующий) и кладёт туда media_keys.
+
+        Если existing_album_key передан, но добавить не удалось (альбом удалён),
+        создаётся новый альбом: с fallback_media_keys (все файлы группы) или media_keys.
+        Возвращает {album_key, album_keys, album_name, created, added}.
+        """
+        keys = list(dict.fromkeys(k for k in media_keys if k))
+        fallback = list(dict.fromkeys(k for k in (fallback_media_keys or media_keys) if k))
+        if not keys:
+            return {"album_key": existing_album_key, "album_keys": [], "album_name": album_name, "created": False, "added": 0}
+
+        client = self._get_client()
+
+        def add_batches(album_key: str, items: List[str]) -> None:
+            for start in range(0, len(items), ALBUM_BATCH_SIZE):
+                client.api.add_media_to_album(album_key, items[start:start + ALBUM_BATCH_SIZE])
+
+        if existing_album_key:
+            try:
+                add_batches(existing_album_key, keys)
+                logger.info("Добавлено %s элемент(ов) в существующий альбом «%s»", len(keys), album_name)
+                return {
+                    "album_key": existing_album_key,
+                    "album_keys": [existing_album_key],
+                    "album_name": album_name,
+                    "created": False,
+                    "added": len(keys),
+                }
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Не удалось добавить в существующий альбом «%s» (%s): %s — создаю новый",
+                    album_name, existing_album_key, exc,
+                )
+                keys = fallback or keys
+
+        chunks = [keys] if len(keys) <= ALBUM_LIMIT else [
+            keys[i:i + ALBUM_LIMIT] for i in range(0, len(keys), ALBUM_LIMIT)
+        ]
+        album_keys: List[str] = []
+        for index, chunk in enumerate(chunks, 1):
+            name = album_name if len(chunks) == 1 else f"{album_name} {index}"
+            first_batch = chunk[:ALBUM_BATCH_SIZE]
+            album_key = client.api.create_album(album_name=name, media_keys=first_batch)
+            album_keys.append(album_key)
+            if len(chunk) > ALBUM_BATCH_SIZE:
+                add_batches(album_key, chunk[ALBUM_BATCH_SIZE:])
+            logger.info("Создан альбом «%s» (%s), элементов: %s", name, album_key, len(chunk))
+
+        return {
+            "album_key": album_keys[0],
+            "album_keys": album_keys,
+            "album_name": album_name,
+            "created": True,
+            "added": len(keys),
+        }
+
+    # Совместимость со старым API
+    def upload_photo(self, file_path: str, folder_name: str = "Pictures") -> bool:
+        return bool(self.upload_media(file_path, folder_name).get("success"))
+
+    def batch_upload(self, file_paths: list, folder_name: str = "Pictures", on_progress=None) -> Dict[str, Dict]:
+        results: Dict[str, Dict] = {}
+        total = len(file_paths)
+        for index, file_path in enumerate(file_paths, 1):
+            result = self.upload_media(file_path, folder_name)
+            results[file_path] = result
+            if on_progress:
+                try:
+                    on_progress(index, total, file_path, bool(result.get("success")))
+                except Exception:  # noqa: BLE001
+                    pass
+        return results

@@ -1,0 +1,635 @@
+"""
+Pixel Photos — локальное веб-приложение для безлимитной загрузки медиа с ПК
+в Google Photos (режим Pixel XL, original quality).
+
+Авторизация: вход через Google в окне браузера (Embedded Setup) -> автоматическое
+получение auth_data -> постоянное обновление токенов на ПК. Телефон/эмулятор/
+mitmproxy не требуются.
+"""
+
+import base64
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+from datetime import datetime
+from pathlib import Path
+from typing import List
+
+from flask import Flask, jsonify, redirect, render_template, request
+
+from backend.core.auth_manager import AuthManager
+from backend.core.browser_login import BrowserLoginManager
+from backend.core.google_auth import (
+    GoogleAuthError,
+    normalize_oauth_token,
+    oauth_token_to_auth_data,
+    validate_photos_credential,
+)
+from backend.core.jobs import JobManager, Ledger, scan_media_paths
+from backend.core.uploader import GooglePhotosUploader
+from backend.utils.file_utils import (
+    IMAGE_EXTENSIONS,
+    VIDEO_EXTENSIONS,
+    is_supported_media,
+    validate_media_file,
+)
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "data"
+LOGS_DIR = BASE_DIR / "logs"
+DATA_DIR.mkdir(exist_ok=True)
+LOGS_DIR.mkdir(exist_ok=True)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    handlers=[
+        logging.FileHandler(LOGS_DIR / "app.log", encoding="utf-8"),
+        logging.StreamHandler(),
+    ],
+)
+logger = logging.getLogger(__name__)
+
+app = Flask(
+    __name__,
+    template_folder=str(BASE_DIR / "frontend" / "templates"),
+    static_folder=str(BASE_DIR / "frontend" / "static"),
+)
+app.config["SECRET_KEY"] = os.urandom(24)
+app.config["MAX_CONTENT_LENGTH"] = 4 * 1024 * 1024 * 1024  # 4 GB на файл через браузер
+
+auth_manager: AuthManager = None
+uploader: GooglePhotosUploader = None
+ledger: Ledger = None
+jobs: JobManager = None
+browser_login: BrowserLoginManager = None
+
+
+def init_services() -> bool:
+    global auth_manager, uploader, ledger, jobs, browser_login
+    try:
+        auth_manager = AuthManager(
+            token_file=str(DATA_DIR / "tokens.json"),
+            credentials_file=str(DATA_DIR / "credentials.json"),
+            auth_data_file=str(DATA_DIR / "auth_data.txt"),
+        )
+        uploader = GooglePhotosUploader(auth_manager, timeout=120)
+        ledger = Ledger(str(DATA_DIR / "history.db"))
+        jobs = JobManager(uploader, ledger)
+        browser_login = BrowserLoginManager(auth_manager)
+        logger.info("Сервисы инициализированы")
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Ошибка инициализации сервисов: %s", exc)
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Страницы
+# ---------------------------------------------------------------------------
+
+@app.route("/")
+def index():
+    return render_template("index.html")
+
+
+@app.route("/setup")
+def setup():
+    return redirect("/?login=1")
+
+
+# ---------------------------------------------------------------------------
+# Авторизация
+# ---------------------------------------------------------------------------
+
+@app.route("/api/auth/status", methods=["GET"])
+def auth_status():
+    try:
+        status = auth_manager.get_status()
+        status["upload_mode"] = "pixel-xl-original"
+        status["browser"] = browser_login.get_state() if browser_login else None
+        return jsonify(status)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Ошибка проверки статуса")
+        return jsonify({"authenticated": False, "error": str(exc)}), 500
+
+
+@app.route("/api/auth/browser/start", methods=["POST"])
+def browser_start():
+    try:
+        state = browser_login.start()
+        return jsonify({"success": True, "browser": state})
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Ошибка запуска входа через браузер")
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/auth/browser/status", methods=["GET"])
+def browser_status():
+    state = browser_login.get_state()
+    return jsonify({"browser": state, "auth": auth_manager.get_status()})
+
+
+@app.route("/api/auth/browser/cancel", methods=["POST"])
+def browser_cancel():
+    return jsonify({"success": True, "browser": browser_login.cancel()})
+
+
+@app.route("/api/auth/oauth-token", methods=["POST"])
+def auth_from_oauth_token():
+    """Ручной ввод cookie oauth_token (запасной вариант, если окно Chrome не подошло)."""
+    try:
+        data = request.get_json(force=True, silent=True) or {}
+        token = normalize_oauth_token(data.get("oauth_token") or "")
+        auth_data, email = oauth_token_to_auth_data(token)
+        validate_photos_credential(auth_data)
+        status = auth_manager.set_auth_data(auth_data)
+        uploader.reset_client()
+        logger.info("Аккаунт %s подключён по oauth_token", email)
+        return jsonify({"success": True, "email": email, "status": status})
+    except GoogleAuthError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Ошибка подключения по oauth_token")
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/auth/auth-data", methods=["POST"])
+def auth_from_auth_data():
+    """Дополнительно: вставить готовую строку auth_data (androidId=...&Token=...)."""
+    try:
+        data = request.get_json(force=True, silent=True) or {}
+        raw = (data.get("auth_data") or "").strip()
+        if not raw:
+            return jsonify({"error": "Вставьте auth_data"}), 400
+        status = auth_manager.set_auth_data(raw)
+        uploader.reset_client()
+        return jsonify({"success": True, "status": status})
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Ошибка сохранения auth_data")
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/auth/logout", methods=["POST"])
+def logout():
+    try:
+        browser_login.cancel()
+        auth_manager.logout()
+        uploader.reset_client()
+        return jsonify({"success": True, "status": auth_manager.get_status()})
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": str(exc)}), 500
+
+
+# ---------------------------------------------------------------------------
+# Загрузка файлов из браузера
+# ---------------------------------------------------------------------------
+
+def _safe_original_name(raw_name: str) -> str:
+    name = os.path.basename((raw_name or "").replace("\\", "/")).strip()
+    name = name.replace("\x00", "")
+    if not name or name in (".", ".."):
+        raise ValueError("Некорректное имя файла")
+    return name[:255]
+
+
+def _save_uploaded_file(file_storage) -> str:
+    original_name = _safe_original_name(file_storage.filename)
+    temp_dir = tempfile.mkdtemp(prefix="gp_upload_")
+    temp_path = os.path.join(temp_dir, original_name)
+    file_storage.save(temp_path)
+    return temp_path
+
+
+@app.route("/api/upload", methods=["POST"])
+def upload_single():
+    temp_path = None
+    try:
+        if not auth_manager.is_authenticated():
+            return jsonify({"error": "Аккаунт не подключён. Войдите через Google."}), 401
+        if "file" not in request.files:
+            return jsonify({"error": "Файл не найден в запросе"}), 400
+        file_storage = request.files["file"]
+        if not file_storage.filename:
+            return jsonify({"error": "Файл не выбран"}), 400
+        if not is_supported_media(file_storage.filename):
+            return jsonify({"error": "Неподдерживаемый тип файла"}), 400
+
+        temp_path = _save_uploaded_file(file_storage)
+        # Сохраняем исходную дату изменения файла (drag & drop): иначе gpmc возьмёт
+        # время создания временного файла, и фото получит дату «сейчас».
+        last_modified = request.form.get("last_modified")
+        if last_modified:
+            try:
+                mtime = float(last_modified) / 1000.0
+                if mtime > 0:
+                    os.utime(temp_path, (mtime, mtime))
+            except (TypeError, ValueError, OSError):
+                logger.warning("Некорректная дата файла: %r", last_modified)
+        if not validate_media_file(temp_path):
+            return jsonify({"error": "Файл не является валидным изображением/видео"}), 400
+
+        archive = str(request.form.get("archive", "")).lower() in ("1", "true", "on", "yes")
+        favorite = str(request.form.get("favorite", "")).lower() in ("1", "true", "on", "yes")
+        album_name = (request.form.get("album_name") or "").strip()
+
+        logger.info("Загрузка из браузера: %s (archive=%s, favorite=%s)", os.path.basename(temp_path), archive, favorite)
+        result = uploader.upload_media(temp_path, archive=archive, favorite=favorite)
+        if result.get("success"):
+            try:
+                stat = os.stat(temp_path)
+                ledger.record(temp_path, result, stat.st_size, stat.st_mtime)
+            except Exception:  # noqa: BLE001
+                logger.exception("Не удалось записать загрузку в журнал")
+            if album_name and result.get("media_key"):
+                try:
+                    album_key_id = "single:" + album_name.lower()
+                    info = uploader.add_media_to_album_group(
+                        album_name, [result["media_key"]], existing_album_key=ledger.get_album(album_key_id)
+                    )
+                    ledger.save_album(album_key_id, album_name, info["album_key"])
+                    result["album"] = {"name": album_name, "album_key": info["album_key"], "created": bool(info.get("created"))}
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Не удалось добавить файл в альбом «%s»: %s", album_name, exc)
+                    result.setdefault("warnings", []).append(f"Альбом: {exc}")
+            return jsonify({"success": True, "message": f"Файл {result['file_name']} загружен", **result})
+        return jsonify({"success": False, "error": result.get("error", "Не удалось загрузить файл"), **result}), 500
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Ошибка загрузки файла")
+        return jsonify({"error": str(exc)}), 500
+    finally:
+        if temp_path:
+            shutil.rmtree(os.path.dirname(temp_path), ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Загрузка локальных папок с ПК (быстрый режим)
+# ---------------------------------------------------------------------------
+
+@app.route("/api/scan", methods=["POST"])
+def scan_path():
+    try:
+        data = request.get_json(force=True, silent=True) or {}
+        raw_path = (data.get("path") or "").strip().strip('"')
+        if not raw_path:
+            return jsonify({"error": "Укажите путь к папке или файлу на ПК"}), 400
+        recursive = bool(data.get("recursive", True))
+        media_type = data.get("media_type") or "all"
+        if media_type not in ("all", "image", "video"):
+            media_type = "all"
+        paths = scan_media_paths(raw_path, recursive=recursive, media_type=media_type)
+        total_size = 0
+        for path in paths[:2000]:
+            try:
+                total_size += os.path.getsize(path)
+            except OSError:
+                pass
+        return jsonify({
+            "success": True,
+            "path": os.path.abspath(raw_path),
+            "count": len(paths),
+            "total_size": total_size if len(paths) <= 2000 else None,
+            "sample": [os.path.basename(p) for p in paths[:10]],
+        })
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": str(exc)}), 400
+
+
+@app.route("/api/upload/path", methods=["POST"])
+def upload_path():
+    try:
+        if not auth_manager.is_authenticated():
+            return jsonify({"error": "Аккаунт не подключён. Войдите через Google."}), 401
+        data = request.get_json(force=True, silent=True) or {}
+        raw_path = (data.get("path") or "").strip().strip('"')
+        if not raw_path:
+            return jsonify({"error": "Укажите путь к папке или файлу на ПК"}), 400
+        recursive = bool(data.get("recursive", True))
+        skip_uploaded = bool(data.get("skip_uploaded", True))
+        media_type = data.get("media_type") or "all"
+        if media_type not in ("all", "image", "video"):
+            media_type = "all"
+        paths = scan_media_paths(raw_path, recursive=recursive, media_type=media_type)
+        if not paths:
+            return jsonify({"error": "В указанном пути нет поддерживаемых медиафайлов"}), 400
+
+        abs_raw = os.path.abspath(raw_path)
+        root_dir = abs_raw if os.path.isdir(abs_raw) else os.path.dirname(abs_raw)
+        root_name = os.path.basename(root_dir.rstrip("\\/")) or "Album"
+
+        try:
+            workers = int(data.get("workers") or 3)
+        except (TypeError, ValueError):
+            workers = 3
+        album_mode = data.get("album_mode") or "per_folder"
+        if album_mode not in ("per_folder", "single", "none"):
+            album_mode = "per_folder"
+        album_name = (data.get("album_name") or "").strip() or root_name
+        archive = bool(data.get("archive", False))
+        favorite = bool(data.get("favorite", False))
+
+        job = jobs.start_job(
+            paths,
+            folder_name="Pictures",
+            skip_uploaded=skip_uploaded,
+            workers=workers,
+            album_mode=album_mode,
+            album_name=album_name,
+            root_dir=root_dir,
+            root_name=root_name,
+            archive=archive,
+            favorite=favorite,
+        )
+        return jsonify({"success": True, "job": job})
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Ошибка запуска загрузки папки")
+        return jsonify({"error": str(exc)}), 400
+
+
+@app.route("/api/jobs", methods=["GET"])
+def list_jobs():
+    return jsonify({"jobs": jobs.list_jobs()})
+
+
+@app.route("/api/jobs/<job_id>", methods=["GET"])
+def get_job(job_id: str):
+    job = jobs.get_job(job_id)
+    if not job:
+        return jsonify({"error": "Задание не найдено"}), 404
+    return jsonify({"job": job})
+
+
+@app.route("/api/jobs/<job_id>/cancel", methods=["POST"])
+def cancel_job(job_id: str):
+    ok = jobs.cancel_job(job_id)
+    return jsonify({"success": ok, "job": jobs.get_job(job_id)})
+
+
+# ---------------------------------------------------------------------------
+# Нативные диалоги Windows (выбор папки / ZIP-файла)
+# ---------------------------------------------------------------------------
+
+def _run_native_dialog(kind: str) -> str:
+    """Открывает нативное окно Windows (PowerShell + WinForms) и возвращает выбранный путь.
+
+    tkinter не используется: в некоторых сборках Python у него не находится Tcl/Tk.
+    PowerShell есть в Windows из коробки; диалог показывается поверх окон (TopMost).
+    """
+    if kind == "folder":
+        dialog_code = """
+$dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+$dialog.Description = 'Выберите папку для загрузки'
+$dialog.ShowNewFolderButton = $false
+$result = $dialog.ShowDialog($form)
+if ($result -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dialog.SelectedPath }
+"""
+    else:
+        dialog_code = """
+$dialog = New-Object System.Windows.Forms.OpenFileDialog
+$dialog.Title = 'Выберите ZIP-архив'
+$dialog.Filter = 'ZIP-архивы (*.zip)|*.zip|Все файлы (*.*)|*.*'
+$dialog.Multiselect = $false
+$result = $dialog.ShowDialog($form)
+if ($result -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dialog.FileName }
+"""
+    script = f"""
+Add-Type -AssemblyName System.Windows.Forms
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$form = New-Object System.Windows.Forms.Form
+$form.TopMost = $true
+$form.ShowInTaskbar = $false
+$form.WindowState = 'Minimized'
+$form.Show()
+{dialog_code}
+$form.Close()
+"""
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    try:
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-STA", "-EncodedCommand", encoded],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError("Нативные диалоги выбора папки/ZIP доступны только в Windows") from exc
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or "Не удалось открыть диалог Windows")
+    lines = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
+@app.route("/api/dialog/select-folder", methods=["POST"])
+def dialog_select_folder():
+    try:
+        path = _run_native_dialog("folder")
+        if not path:
+            return jsonify({"success": False, "cancelled": True})
+        return jsonify({"success": True, "path": path})
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Ошибка открытия диалога выбора папки")
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/dialog/select-zip", methods=["POST"])
+def dialog_select_zip():
+    try:
+        path = _run_native_dialog("zip")
+        if not path:
+            return jsonify({"success": False, "cancelled": True})
+        return jsonify({"success": True, "path": path})
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Ошибка открытия диалога выбора ZIP")
+        return jsonify({"error": str(exc)}), 500
+
+
+# ---------------------------------------------------------------------------
+# ZIP-архивы
+# ---------------------------------------------------------------------------
+
+def _decode_zip_name(info: zipfile.ZipInfo) -> str:
+    """Имя файла в ZIP; исправляет cp437-кракозябры русских имён из Windows-архивов."""
+    name = info.filename
+    if not (info.flag_bits & 0x800):
+        try:
+            raw = name.encode("cp437")
+            for encoding in ("utf-8", "cp866", "cp1251"):
+                try:
+                    candidate = raw.decode(encoding)
+                except UnicodeDecodeError:
+                    continue
+                if candidate != name and any("\u0400" <= ch <= "\u04FF" for ch in candidate):
+                    name = candidate
+                    break
+        except Exception:  # noqa: BLE001
+            pass
+    return name.replace("\\", "/")
+
+
+def _zip_member_target(dest_dir: str, member_name: str) -> str:
+    member_name = member_name.replace("\\", "/")
+    if member_name.startswith("/") or (len(member_name) > 1 and member_name[1] == ":"):
+        return ""
+    parts: List[str] = []
+    for part in member_name.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return ""  # защита от path traversal
+        clean = "".join(ch for ch in part if ch not in '<>:"|?*').strip().rstrip(".")
+        if clean:
+            parts.append(clean)
+    if not parts:
+        return ""
+    target = os.path.join(dest_dir, *parts)
+    base = os.path.abspath(dest_dir)
+    if os.path.commonpath([base, os.path.abspath(target)]) != base:
+        return ""
+    return target
+
+
+def _unique_path(path: str) -> str:
+    if not os.path.exists(path):
+        return path
+    stem, ext = os.path.splitext(path)
+    index = 1
+    while os.path.exists(f"{stem} ({index}){ext}"):
+        index += 1
+    return f"{stem} ({index}){ext}"
+
+
+def _extract_zip_media(zip_path: str, dest_dir: str, media_type: str = "all") -> List[str]:
+    """Распаковывает из ZIP только фото/видео, сохраняя структуру папок и даты файлов."""
+    extracted: List[str] = []
+    skipped_unsafe = 0
+    with zipfile.ZipFile(zip_path) as archive:
+        for info in archive.infolist():
+            if info.is_dir():
+                continue
+            name = _decode_zip_name(info)
+            base_name = os.path.basename(name)
+            if not base_name or base_name.startswith("._") or "__MACOSX" in name.split("/"):
+                continue
+            if base_name.lower() in (".ds_store", "thumbs.db", "desktop.ini"):
+                continue
+            extension = os.path.splitext(base_name)[1].lower()
+            if extension in IMAGE_EXTENSIONS:
+                if media_type == "video":
+                    continue
+            elif extension in VIDEO_EXTENSIONS:
+                if media_type == "image":
+                    continue
+            else:
+                continue
+
+            target = _zip_member_target(dest_dir, name)
+            if not target:
+                skipped_unsafe += 1
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            target = _unique_path(target)
+            try:
+                with archive.open(info) as source, open(target, "wb") as output:
+                    shutil.copyfileobj(source, output, 1024 * 1024)
+                try:
+                    mtime = datetime(*info.date_time).timestamp()
+                    if mtime > 0:
+                        os.utime(target, (mtime, mtime))
+                except Exception:  # noqa: BLE001
+                    pass
+                extracted.append(target)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Не удалось распаковать %s из ZIP: %s", name, exc)
+                try:
+                    os.remove(target)
+                except OSError:
+                    pass
+    if skipped_unsafe:
+        logger.warning("Пропущено небезопасных путей в ZIP: %s", skipped_unsafe)
+    return extracted
+
+
+@app.route("/api/upload/zip", methods=["POST"])
+def upload_zip():
+    """Распаковывает локальный ZIP-архив и ставит медиафайлы в очередь загрузки."""
+    try:
+        if not auth_manager.is_authenticated():
+            return jsonify({"error": "Аккаунт не подключён. Войдите через Google."}), 401
+        data = request.get_json(force=True, silent=True) or {}
+        raw_path = (data.get("path") or "").strip().strip('"')
+        if not raw_path:
+            return jsonify({"error": "Укажите путь к ZIP-архиву"}), 400
+        zip_path = os.path.abspath(raw_path)
+        if not os.path.isfile(zip_path):
+            return jsonify({"error": f"ZIP-архив не найден: {zip_path}"}), 400
+        if not zip_path.lower().endswith(".zip") or not zipfile.is_zipfile(zip_path):
+            return jsonify({"error": "Файл не является ZIP-архивом"}), 400
+
+        media_type = data.get("media_type") or "all"
+        if media_type not in ("all", "image", "video"):
+            media_type = "all"
+        try:
+            workers = int(data.get("workers") or 3)
+        except (TypeError, ValueError):
+            workers = 3
+        album_mode = data.get("album_mode") or "per_folder"
+        if album_mode not in ("per_folder", "single", "none"):
+            album_mode = "per_folder"
+        archive = bool(data.get("archive", False))
+        favorite = bool(data.get("favorite", False))
+
+        extract_dir = tempfile.mkdtemp(prefix="gp_zip_")
+        try:
+            files = _extract_zip_media(zip_path, extract_dir, media_type)
+        except Exception as exc:  # noqa: BLE001
+            shutil.rmtree(extract_dir, ignore_errors=True)
+            return jsonify({"error": f"Не удалось распаковать ZIP: {exc}"}), 400
+        if not files:
+            shutil.rmtree(extract_dir, ignore_errors=True)
+            return jsonify({"error": "В ZIP-архиве не найдено поддерживаемых фото или видео"}), 400
+
+        archive_name = os.path.splitext(os.path.basename(zip_path))[0] or "Archive"
+        album_name = (data.get("album_name") or "").strip() or archive_name
+        job = jobs.start_job(
+            files,
+            folder_name="Pictures",
+            skip_uploaded=bool(data.get("skip_uploaded", True)),
+            workers=workers,
+            album_mode=album_mode,
+            album_name=album_name,
+            root_dir=extract_dir,
+            root_name=archive_name,
+            archive=archive,
+            favorite=favorite,
+            cleanup_dir=extract_dir,
+            album_key_namespace="zip:" + archive_name.lower(),
+        )
+        logger.info("ZIP %s распакован: %s медиафайлов", os.path.basename(zip_path), len(files))
+        return jsonify({"success": True, "job": job, "extracted": len(files), "zip_name": os.path.basename(zip_path)})
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Ошибка обработки ZIP-архива")
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/history", methods=["GET"])
+def history():
+    return jsonify({"stats": ledger.stats(), "recent": ledger.recent(100)})
+
+
+if __name__ == "__main__":
+    logger.info("=" * 60)
+    logger.info("Pixel Photos (PC, Pixel XL mode) - запуск")
+    logger.info("=" * 60)
+    if not init_services():
+        raise SystemExit("Не удалось инициализировать сервисы")
+    debug = os.environ.get("GP_DEBUG", "0") == "1"
+    host = os.environ.get("GP_HOST", "127.0.0.1")
+    port = int(os.environ.get("GP_PORT", "5000"))
+    logger.info("Откройте http://localhost:%s", port)
+    app.run(debug=debug, host=host, port=port, threaded=True, use_reloader=False)

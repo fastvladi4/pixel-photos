@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+
+# Virtual environments
+venv/
+env/
+ENV/
+
+# Secrets and user data (НЕ КОММИТИТЬ)
+data/*
+!data/.gitkeep
+logs/*
+!logs/.gitkeep
+*.har
+*.flow
+*.mitm
+failed_skipped_files.log
+*.log
+
+# Архив старых прототипов (содержит старые токены и личные тестовые фото)
+legacy/
+
+# IDE / OS
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Temp
+*.tmp
+temp/
+tmp/

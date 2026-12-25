@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#0B57D0">
+    <title>Pixel Photos — безлимитный бэкап в Google Photos</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%230B57D0'/%3E%3Cpath d='M7 17l3-4 2 2.5L15 11l3 6H7zm1.5-7a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3z' fill='white'/%3E%3C/svg%3E">
+    <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+</head>
+<body>
+    <!-- SVG-иконки (Material Symbols outline) -->
+    <svg xmlns="http://www.w3.org/2000/svg" style="display:none">
+        <symbol id="i-photo" viewBox="0 0 24 24"><path d="M21 19V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z"/></symbol>
+        <symbol id="i-upload" viewBox="0 0 24 24"><path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM14 13v4h-4v-4H7l5-5 5 5h-3z"/></symbol>
+        <symbol id="i-folder" viewBox="0 0 24 24"><path d="M10 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/></symbol>
+        <symbol id="i-check" viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z"/></symbol>
+        <symbol id="i-error" viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-2h2v2zm0-4h-2V7h2v6z"/></symbol>
+        <symbol id="i-history" viewBox="0 0 24 24"><path d="M13 3a9 9 0 0 0-9 9H1l3.89 3.89.07.14L9 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42A8.954 8.954 0 0 0 13 21a9 9 0 0 0 0-18zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z"/></symbol>
+        <symbol id="i-logout" viewBox="0 0 24 24"><path d="M17 7l-1.41 1.41L18.17 11H8v2h10.17l-2.58 2.58L17 17l5-5zM4 5h8V3H4c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h8v-2H4V5z"/></symbol>
+        <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M17.65 6.35A7.958 7.958 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></symbol>
+        <symbol id="i-close" viewBox="0 0 24 24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></symbol>
+        <symbol id="i-search" viewBox="0 0 24 24"><path d="M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></symbol>
+        <symbol id="i-video" viewBox="0 0 24 24"><path d="M18 4l2 4h-3l-2-4h-2l2 4h-3l-2-4H8l2 4H7L5 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V4h-4z"/></symbol>
+        <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm-2 16l-4-4 1.41-1.41L10 14.17l6.59-6.59L18 9l-8 8z"/></symbol>
+        <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41z"/></symbol>
+        <symbol id="i-trash" viewBox="0 0 24 24"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></symbol>
+        <symbol id="i-open" viewBox="0 0 24 24"><path d="M19 19H5V5h7V3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14c1.1 0 2-.9 2-2v-7h-2v7zM14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7z"/></symbol>
+        <symbol id="i-google" viewBox="0 0 48 48"><path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.3 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.9 1.2 8 3.1l5.7-5.7C34.1 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z"/><path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.9 1.2 8 3.1l5.7-5.7C34.1 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.3 0-9.7-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z"/></symbol>
+        <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 9c1.65 0 3 1.35 3 3s-1.35 3-3 3-3-1.35-3-3 1.35-3 3-3m0-2c-2.76 0-5 2.24-5 5s2.24 5 5 5 5-2.24 5-5-2.24-5-5-5zM2 13h2c.55 0 1-.45 1-1s-.45-1-1-1H2c-.55 0-1 .45-1 1s.45 1 1 1zm18 0h2c.55 0 1-.45 1-1s-.45-1-1-1h-2c-.55 0-1 .45-1 1s.45 1 1 1zM11 2v2c0 .55.45 1 1 1s1-.45 1-1V2c0-.55-.45-1-1-1s-1 .45-1 1zm0 18v2c0 .55.45 1 1 1s1-.45 1-1v-2c0-.55-.45-1-1-1s-1 .45-1 1zM5.99 4.58a.996.996 0 0 0-1.41 0 .996.996 0 0 0 0 1.41l1.06 1.06c.39.39 1.03.39 1.41 0s.39-1.03 0-1.41L5.99 4.58zm12.37 12.37a.996.996 0 0 0-1.41 0 .996.996 0 0 0 0 1.41l1.06 1.06c.39.39 1.03.39 1.41 0a.996.996 0 0 0 0-1.41l-1.06-1.06zm1.06-10.96a.996.996 0 0 0 0-1.41.996.996 0 0 0-1.41 0l-1.06 1.06c-.39.39-.39 1.03 0 1.41s1.03.39 1.41 0l1.06-1.06zM7.05 18.36a.996.996 0 0 0 0-1.41.996.996 0 0 0-1.41 0l-1.06 1.06c-.39.39-.39 1.03 0 1.41s1.03.39 1.41 0l1.06-1.06z"/></symbol>
+        <symbol id="i-moon" viewBox="0 0 24 24"><path d="M9.37 5.51A7.35 7.35 0 0 0 9.1 7.5c0 4.08 3.32 7.4 7.4 7.4.68 0 1.35-.09 1.99-.27A7.014 7.014 0 0 1 12 19c-3.86 0-7-3.14-7-7 0-2.93 1.81-5.45 4.37-6.49zM12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.389 5.389 0 0 1-4.4 2.26 5.403 5.403 0 0 1-3.14-9.8c-.44-.06-.9-.1-1.36-.1z"/></symbol>
+        <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></symbol>
+        <symbol id="i-archive" viewBox="0 0 24 24"><path d="M20.54 5.23l-1.39-1.68C18.88 3.21 18.47 3 18 3H6c-.47 0-.88.21-1.16.55L3.46 5.23C3.17 5.57 3 6.02 3 6.5V19c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V6.5c0-.48-.17-.93-.46-1.27zM12 17.5L6.5 12H10v-2h4v2h3.5L12 17.5zM5.12 5l.81-1h12l.94 1H5.12z"/></symbol>
+    </svg>
+
+    <div class="app">
+        <header class="top-bar">
+            <div class="brand">
+                <div class="brand-logo"><svg><use href="#i-photo"/></svg></div>
+                <div class="brand-text">
+                    <div class="brand-title">Pixel Photos</div>
+                    <div class="brand-sub">Безлимитный бэкап · Pixel XL</div>
+                </div>
+            </div>
+            <div class="top-actions">
+                <button class="icon-btn" id="theme-toggle-btn" type="button" title="Переключить тему">
+                    <svg><use href="#i-moon"/></svg>
+                </button>
+                <button class="account-chip" id="account-chip" type="button" title="Аккаунт">
+                    <span class="avatar" id="account-avatar">?</span>
+                    <span class="account-chip-text">
+                        <span class="account-chip-name" id="account-chip-name">Не подключён</span>
+                        <span class="account-chip-sub" id="account-chip-sub">Нажмите, чтобы войти</span>
+                    </span>
+                    <svg class="icon sm"><use href="#i-chevron"/></svg>
+                </button>
+            </div>
+        </header>
+
+        <main class="page">
+            <!-- Приветствие / подключение -->
+            <section class="hero">
+                <div class="hero-copy">
+                    <h1 id="hero-title">Загружайте фото и видео с ПК в Google Photos</h1>
+                    <p id="hero-text">Оригинальное качество, без расхода места в Google-аккаунте. Войдите один раз — дальше всё работает с компьютера без телефона.</p>
+                </div>
+                <div id="hero-action"></div>
+            </section>
+
+            <!-- Статус аккаунта -->
+            <section id="account-card" class="card account-card" hidden>
+                <div class="account-card-left">
+                    <div class="account-card-icon"><svg><use href="#i-shield"/></svg></div>
+                    <div>
+                        <div class="account-card-title" id="account-card-title">Аккаунт подключён</div>
+                        <div class="account-card-sub" id="account-card-sub"></div>
+                    </div>
+                </div>
+                <div class="account-card-right">
+                    <span class="chip success" id="account-mode-chip">Pixel XL · Original quality · Безлимит</span>
+                    <button class="btn text" id="logout-btn" type="button"><svg class="icon sm"><use href="#i-logout"/></svg>Отключить</button>
+                </div>
+            </section>
+
+            <!-- Статистика -->
+            <section class="stats-grid" aria-label="Статистика">
+                <div class="card stat-card">
+                    <div class="stat-icon blue"><svg><use href="#i-check"/></svg></div>
+                    <div class="stat-value" id="stat-success">0</div>
+                    <div class="stat-label">Загружено файлов</div>
+                </div>
+                <div class="card stat-card">
+                    <div class="stat-icon green"><svg><use href="#i-upload"/></svg></div>
+                    <div class="stat-value" id="stat-bytes">0 Б</div>
+                    <div class="stat-label">Объём без расхода квоты</div>
+                </div>
+                <div class="card stat-card">
+                    <div class="stat-icon red"><svg><use href="#i-error"/></svg></div>
+                    <div class="stat-value" id="stat-errors">0</div>
+                    <div class="stat-label">Ошибок</div>
+                </div>
+            </section>
+
+            <!-- Загрузка -->
+            <section class="card upload-card" id="upload-card">
+                <div class="tabs" role="tablist">
+                    <button class="tab active" role="tab" data-tab="folder" type="button"><svg class="icon sm"><use href="#i-folder"/></svg>Папка на ПК</button>
+                    <button class="tab" role="tab" data-tab="files" type="button"><svg class="icon sm"><use href="#i-upload"/></svg>Файлы</button>
+                    <button class="tab" role="tab" data-tab="zip" type="button"><svg class="icon sm"><use href="#i-archive"/></svg>ZIP-архив</button>
+                </div>
+
+                <!-- Вкладка: папка -->
+                <div class="tab-panel active" id="tab-folder">
+                    <div class="field">
+                        <label for="pc-path">Путь к папке или файлу на этом компьютере</label>
+                        <div class="input-row">
+                            <div class="input-wrap">
+                                <svg class="icon input-icon"><use href="#i-folder"/></svg>
+                                <input type="text" id="pc-path" class="input with-icon" placeholder="D:\Фото\2025" autocomplete="off" spellcheck="false">
+                            </div>
+                            <button class="btn tonal" id="pc-pick-btn" type="button"><svg class="icon sm"><use href="#i-folder"/></svg>Выбрать папку</button>
+                        </div>
+                        <div class="field-hint">Файлы читаются напрямую с диска и отправляются в Google Photos — без копирования через браузер.</div>
+                    </div>
+                    <div class="options-grid">
+                        <div class="field">
+                            <label for="pc-media-type">Тип файлов</label>
+                            <select id="pc-media-type" class="input select">
+                                <option value="all" selected>Все медиа</option>
+                                <option value="image">Только фото</option>
+                                <option value="video">Только видео</option>
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label for="pc-workers">Потоков загрузки</label>
+                            <select id="pc-workers" class="input select">
+                                <option value="1">1 — надёжно</option>
+                                <option value="2">2</option>
+                                <option value="3" selected>3 — рекомендуется</option>
+                                <option value="4">4</option>
+                                <option value="6">6</option>
+                                <option value="8">8 — максимум</option>
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label for="pc-album-mode">Альбомы</label>
+                            <select id="pc-album-mode" class="input select">
+                                <option value="per_folder" selected>По папкам (каждая папка → альбом)</option>
+                                <option value="single">Один альбом на всё</option>
+                                <option value="none">Не создавать</option>
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label for="pc-album-name">Название альбома</label>
+                            <input type="text" id="pc-album-name" class="input" placeholder="По имени папки" disabled>
+                        </div>
+                    </div>
+                    <div class="switch-row">
+                        <label class="switch"><input type="checkbox" id="pc-recursive" checked><span class="switch-track"><span class="switch-thumb"></span></span><span>Включая подпапки</span></label>
+                        <label class="switch"><input type="checkbox" id="pc-skip" checked><span class="switch-track"><span class="switch-thumb"></span></span><span>Пропускать уже загруженные</span></label>
+                        <label class="switch"><input type="checkbox" id="pc-archive"><span class="switch-track"><span class="switch-thumb"></span></span><span>В архив (скрытые)</span></label>
+                        <label class="switch"><input type="checkbox" id="pc-favorite"><span class="switch-track"><span class="switch-thumb"></span></span><span>В избранное</span></label>
+                    </div>
+                    <div class="actions">
+                        <button class="btn tonal" id="scan-btn" type="button"><svg class="icon sm"><use href="#i-search"/></svg>Проверить</button>
+                        <button class="btn filled" id="path-upload-btn" type="button"><svg class="icon sm"><use href="#i-upload"/></svg>Загрузить папку</button>
+                    </div>
+                    <div id="scan-info" class="scan-info"></div>
+                </div>
+
+                <!-- Вкладка: файлы -->
+                <div class="tab-panel" id="tab-files">
+                    <div class="options-grid files-options">
+                        <div class="field">
+                            <label for="files-album-name">Альбом (необязательно)</label>
+                            <input type="text" id="files-album-name" class="input" placeholder="Название альбома — все файлы попадут в него">
+                        </div>
+                        <div class="switch-row compact">
+                            <label class="switch"><input type="checkbox" id="files-archive"><span class="switch-track"><span class="switch-thumb"></span></span><span>В архив (скрытые)</span></label>
+                            <label class="switch"><input type="checkbox" id="files-favorite"><span class="switch-track"><span class="switch-thumb"></span></span><span>В избранное</span></label>
+                        </div>
+                    </div>
+                    <div class="drop-zone" id="drop-zone">
+                        <div class="drop-icon"><svg><use href="#i-upload"/></svg></div>
+                        <div class="drop-title">Перетащите фото и видео сюда</div>
+                        <div class="drop-sub">или выберите файлы на компьютере</div>
+                        <button class="btn filled" id="pick-files-btn" type="button">Выбрать файлы</button>
+                        <input type="file" id="file-input" multiple accept="image/*,video/*" hidden>
+                        <div class="drop-hint">JPG, PNG, HEIC, WEBP, GIF, MP4, MOV и другие форматы</div>
+                    </div>
+                    <div id="file-list" hidden>
+                        <div class="file-list-head">
+                            <div class="file-list-title">Выбрано файлов: <span id="selected-count">0</span></div>
+                            <button class="btn text" id="clear-btn" type="button"><svg class="icon sm"><use href="#i-trash"/></svg>Очистить</button>
+                        </div>
+                        <div id="files-container" class="file-chips"></div>
+                        <div class="actions">
+                            <button class="btn filled" id="upload-btn" type="button"><svg class="icon sm"><use href="#i-upload"/></svg>Загрузить выбранные</button>
+                        </div>
+                        <div id="upload-progress" class="inline-progress" hidden>
+                            <div class="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
+                            <div class="progress-caption" id="progress-text"></div>
+                        </div>
+                        <div id="upload-results" class="result-list" hidden></div>
+                    </div>
+                </div>
+
+                <!-- Вкладка: ZIP-архив -->
+                <div class="tab-panel" id="tab-zip">
+                    <div class="field">
+                        <label for="zip-path">ZIP-архив на этом компьютере</label>
+                        <div class="input-row">
+                            <div class="input-wrap">
+                                <svg class="icon input-icon"><use href="#i-archive"/></svg>
+                                <input type="text" id="zip-path" class="input with-icon" placeholder="D:\Архивы\photos.zip" autocomplete="off" spellcheck="false">
+                            </div>
+                            <button class="btn tonal" id="zip-pick-btn" type="button"><svg class="icon sm"><use href="#i-archive"/></svg>Выбрать ZIP</button>
+                        </div>
+                        <div class="field-hint">Из архива распаковываются только фото и видео (структура папок и даты сохраняются), остальные файлы игнорируются. Временные файлы удаляются после загрузки.</div>
+                    </div>
+                    <div class="options-grid">
+                        <div class="field">
+                            <label for="zip-media-type">Тип файлов</label>
+                            <select id="zip-media-type" class="input select">
+                                <option value="all" selected>Все медиа</option>
+                                <option value="image">Только фото</option>
+                                <option value="video">Только видео</option>
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label for="zip-workers">Потоков загрузки</label>
+                            <select id="zip-workers" class="input select">
+                                <option value="1">1 — надёжно</option>
+                                <option value="2">2</option>
+                                <option value="3" selected>3 — рекомендуется</option>
+                                <option value="4">4</option>
+                                <option value="6">6</option>
+                                <option value="8">8 — максимум</option>
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label for="zip-album-mode">Альбомы</label>
+                            <select id="zip-album-mode" class="input select">
+                                <option value="per_folder" selected>По папкам внутри архива</option>
+                                <option value="single">Один альбом на всё</option>
+                                <option value="none">Не создавать</option>
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label for="zip-album-name">Название альбома</label>
+                            <input type="text" id="zip-album-name" class="input" placeholder="По умолчанию — имя архива" disabled>
+                        </div>
+                    </div>
+                    <div class="switch-row">
+                        <label class="switch"><input type="checkbox" id="zip-archive"><span class="switch-track"><span class="switch-thumb"></span></span><span>В архив (скрытые)</span></label>
+                        <label class="switch"><input type="checkbox" id="zip-favorite"><span class="switch-track"><span class="switch-thumb"></span></span><span>В избранное</span></label>
+                    </div>
+                    <div class="actions">
+                        <button class="btn filled" id="zip-upload-btn" type="button"><svg class="icon sm"><use href="#i-upload"/></svg>Загрузить ZIP</button>
+                    </div>
+                    <div id="zip-info" class="scan-info"></div>
+                </div>
+            </section>
+
+            <!-- Активное задание -->
+            <section class="card job-card" id="job-card" hidden>
+                <div class="job-head">
+                    <div>
+                        <div class="card-title" id="job-title">Загрузка папки</div>
+                        <div class="card-sub" id="job-sub">Подготовка...</div>
+                    </div>
+                    <button class="btn text" id="cancel-job-btn" type="button"><svg class="icon sm"><use href="#i-close"/></svg>Отменить</button>
+                </div>
+                <div class="progress-track"><div class="progress-fill" id="job-fill"></div></div>
+                <div class="job-stats">
+                    <span class="chip" id="job-chip-done">0 / 0</span>
+                    <span class="chip success" id="job-chip-success">Успешно: 0</span>
+                    <span class="chip error" id="job-chip-failed">Ошибки: 0</span>
+                    <span class="chip" id="job-chip-skipped">Пропущено: 0</span>
+                    <span class="chip primary" id="job-chip-albums" hidden></span>
+                </div>
+                <div id="job-albums" class="album-list"></div>
+                <div id="job-results" class="result-list"></div>
+            </section>
+
+            <!-- История -->
+            <section class="card history-card">
+                <div class="history-head">
+                    <div>
+                        <div class="card-title">История загрузок</div>
+                        <div class="card-sub" id="history-stats">Пока ничего не загружено</div>
+                    </div>
+                    <button class="icon-btn" id="history-refresh-btn" type="button" title="Обновить"><svg><use href="#i-refresh"/></svg></button>
+                </div>
+                <div id="history-list" class="result-list"></div>
+            </section>
+        </main>
+
+        <footer class="footer">
+            <span>Pixel Photos · локальное приложение · данные не покидают ваш ПК, кроме загрузки в Google Photos</span>
+        </footer>
+    </div>
+
+    <!-- Снекбар -->
+    <div id="snackbar" class="snackbar" role="status" aria-live="polite"></div>
+
+    <!-- Диалог входа -->
+    <dialog id="login-dialog" class="md-dialog">
+        <div class="dialog-header">
+            <div class="dialog-icon"><svg><use href="#i-google"/></svg></div>
+            <div class="dialog-title-wrap">
+                <div class="dialog-title">Подключение Google-аккаунта</div>
+                <div class="dialog-sub">Один раз выберите аккаунт — дальше загрузка идёт с ПК без телефона</div>
+            </div>
+            <button class="icon-btn" id="login-close-btn" type="button" title="Закрыть"><svg><use href="#i-close"/></svg></button>
+        </div>
+        <div class="dialog-body">
+            <div class="login-primary">
+                <button class="btn google-btn" id="login-browser-btn" type="button">
+                    <svg class="icon"><use href="#i-google"/></svg>
+                    <span>Выбрать аккаунт Google</span>
+                </button>
+                <div class="login-status" id="login-status" hidden>
+                    <div class="spinner" id="login-spinner"></div>
+                    <div>
+                        <div class="login-status-title" id="login-status-title"></div>
+                        <div class="login-status-text" id="login-status-text"></div>
+                    </div>
+                </div>
+                <p class="dialog-hint">Откроется отдельное окно Chrome со страницей входа Google. Выберите аккаунт, введите пароль и нажмите «I agree» — приложение само поймает токен и подключит аккаунт.</p>
+            </div>
+
+            <div class="divider"><span>или вручную</span></div>
+
+            <details class="manual-block">
+                <summary>Не открылось окно? Вставить oauth_token вручную</summary>
+                <ol class="manual-steps">
+                    <li>Откройте <a href="https://accounts.google.com/EmbeddedSetup" target="_blank" rel="noopener">accounts.google.com/EmbeddedSetup</a>, войдите в аккаунт и нажмите «I agree». Страница может «зависнуть» — это нормально.</li>
+                    <li>Нажмите F12 → вкладка <b>Application</b> (или <b>Storage</b>) → <b>Cookies</b> → <b>accounts.google.com</b>.</li>
+                    <li>Скопируйте значение cookie <code>oauth_token</code> и вставьте сюда.</li>
+                </ol>
+                <div class="field">
+                    <label for="oauth-token-input">Значение cookie oauth_token</label>
+                    <input type="password" id="oauth-token-input" class="input" placeholder="Вставьте значение oauth_token" autocomplete="off" spellcheck="false">
+                </div>
+                <button class="btn tonal" id="oauth-token-btn" type="button">Подключить по oauth_token</button>
+                <div id="manual-status" class="manual-status"></div>
+            </details>
+
+            <details class="manual-block">
+                <summary>Дополнительно: вставить готовую auth_data</summary>
+                <div class="field">
+                    <label for="auth-data-input">Строка auth_data (androidId=...&amp;Token=...)</label>
+                    <textarea id="auth-data-input" class="input textarea" rows="3" placeholder="androidId=...&Email=...&Token=...&service=..." spellcheck="false"></textarea>
+                </div>
+                <button class="btn tonal" id="auth-data-btn" type="button">Сохранить auth_data</button>
+                <div id="auth-data-status" class="manual-status"></div>
+            </details>
+        </div>
+    </dialog>
+
+    <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
