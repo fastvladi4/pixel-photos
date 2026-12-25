@@ -353,6 +353,9 @@ function renderResultRow(item) {
     if (item.size) subParts.push(formatBytes(item.size));
     if (item.uploaded_at) subParts.push(formatDate(item.uploaded_at));
     if (item.album) subParts.push(`Альбом: ${item.album}`);
+    if (item.source_action === 'deleted') subParts.push('Исходник удалён после подтверждения Google');
+    if (item.source_action === 'moved') subParts.push('Перемещён в папку загруженного');
+    if (item.source_action_error) subParts.push('Ошибка переноса/удаления (файл цел): ' + item.source_action_error);
     if (item.error) subParts.push(item.error);
     if (item.warnings && item.warnings.length) subParts.push(item.warnings.join('; '));
     return `
@@ -390,6 +393,7 @@ function renderJob(job) {
     const statusNames = { queued: 'В очереди', running: 'Загрузка', done: 'Готово', error: 'Ошибка', cancelled: 'Отменено' };
     let phaseText = statusNames[job.status] || job.status;
     if (job.phase === 'albums') phaseText = 'Создаю альбомы';
+    if (job.phase === 'flags') phaseText = 'Ставлю Архив / Избранное';
     if (isReceiving) phaseText = 'Приём файлов на сервер';
     if (isReceiving) {
         $('job-sub').textContent = `Принято на сервер: ${job.received || 0} из ${total} · в Google загружено: ${job.done || 0}`;
@@ -1261,7 +1265,7 @@ function ensureTrackPolling(track) {
             const done = jobsList.reduce((a, j) => a + (j.done || 0), 0);
             const merged = {
                 status: 'running',
-                phase: receiving ? 'receiving' : (jobsList.some((j) => j.phase === 'albums' && j.status !== 'done') ? 'albums' : 'uploading'),
+                phase: receiving ? 'receiving' : (jobsList.some((j) => j.phase === 'flags' && j.status !== 'done') ? 'flags' : (jobsList.some((j) => j.phase === 'albums' && j.status !== 'done') ? 'albums' : 'uploading')),
                 total: total || (track.ingestIds.length ? 1 : 0),
                 received: receivedSum,
                 done,
@@ -1381,7 +1385,7 @@ async function loadHistory() {
 let sxPollTimer = null;
 
 function switchSettingsTab(name) {
-    ['app', 'sharex', 'system'].forEach((key) => {
+    ['app', 'sharex', 'hot', 'system'].forEach((key) => {
         const btn = $(`set-tab-${key}-btn`);
         const panel = $(`set-panel-${key}`);
         if (btn) btn.classList.toggle('active', key === name);
@@ -1466,6 +1470,7 @@ function openSettingsDialog() {
 
 function closeSettingsDialog() {
     if (sxPollTimer) { clearInterval(sxPollTimer); sxPollTimer = null; }
+    if (hotPollTimer) { clearInterval(hotPollTimer); hotPollTimer = null; }
     if ($('settings-dialog').open) $('settings-dialog').close();
 }
 
@@ -1552,6 +1557,255 @@ function initSettingsControls() {
     });
 }
 
+
+
+/* ------------------------------------------------------------------------- */
+/* Горячие папки на сервере (авто-загрузка любых папок)                        */
+/* ------------------------------------------------------------------------- */
+
+let hotRulesCache = [];
+let hotPollTimer = null;
+
+function updateHotFormHints() {
+    const mode = $('hot-album-mode').value;
+    $('hot-album-name').disabled = mode !== 'single';
+
+    const sa = $('hot-source-action').value;
+    $('hot-move-dir-wrap').style.display = sa === 'move' ? '' : 'none';
+    const hint = $('hot-action-hint');
+    if (sa === 'delete') {
+        hint.style.color = 'var(--md-error)';
+        hint.style.fontWeight = '600';
+        hint.textContent = 'Внимание: файл удаляется с диска ТОЛЬКО после подтверждения Google (наличие проверяется по SHA-1 — если уже в облаке, байты повторно не заливаются). При любой ошибке загрузки или переноса исходник остаётся на месте.';
+    } else if (sa === 'move') {
+        hint.style.color = '';
+        hint.style.fontWeight = '';
+        hint.textContent = 'Файл перемещается только после подтверждения Google (проверка по SHA-1, повторной заливки байт не будет). По умолчанию в подпапку _Загружено — она автоматически исключается из наблюдения, зацикливания нет. При ошибке переноса файл не удаляется.';
+    } else {
+        hint.style.color = '';
+        hint.style.fontWeight = '';
+        hint.textContent = 'Файлы остаются на месте. Движок запоминает учтённые файлы (переживает перезапуск сервера) и не ставит их повторно. Перед стартом загрузки проверяется, что файл дописан.';
+    }
+}
+
+function hotFormReset() {
+    $('hot-edit-id').value = '';
+    $('hot-path').value = '';
+    $('hot-media-type').value = 'all';
+    $('hot-album-mode').value = 'per_folder';
+    $('hot-album-name').value = '';
+    $('hot-workers').value = '3';
+    $('hot-recursive').checked = true;
+    $('hot-archive').checked = false;
+    $('hot-favorite').checked = false;
+    $('hot-include-existing').checked = false;
+    $('hot-source-action').value = 'keep';
+    $('hot-move-dir').value = '';
+    $('hot-form-title').textContent = 'Добавить горячую папку';
+    $('hot-save-btn').textContent = 'Добавить горячую папку';
+    setStatusText('hot-form-status', '');
+    updateHotFormHints();
+}
+
+function hotFormFill(rule) {
+    $('hot-edit-id').value = rule.id || '';
+    $('hot-path').value = rule.path || '';
+    $('hot-media-type').value = rule.media_type || 'all';
+    $('hot-album-mode').value = rule.album_mode || 'per_folder';
+    $('hot-album-name').value = rule.album_name || '';
+    $('hot-workers').value = String(rule.workers || 3);
+    $('hot-recursive').checked = rule.recursive !== false;
+    $('hot-archive').checked = Boolean(rule.archive);
+    $('hot-favorite').checked = Boolean(rule.favorite);
+    $('hot-include-existing').checked = false;
+    $('hot-source-action').value = rule.source_action || 'keep';
+    $('hot-move-dir').value = rule.move_to_dir || '';
+    $('hot-form-title').textContent = 'Изменить правило: ' + (rule.path || '');
+    $('hot-save-btn').textContent = 'Сохранить правило';
+    setStatusText('hot-form-status', '');
+    updateHotFormHints();
+}
+
+async function saveHotRule() {
+    const editId = $('hot-edit-id').value;
+    const existing = hotRulesCache.find((r) => r.id === editId);
+    const payload = {
+        path: $('hot-path').value.trim(),
+        enabled: existing ? existing.enabled : true,
+        recursive: $('hot-recursive').checked,
+        media_type: $('hot-media-type').value,
+        album_mode: $('hot-album-mode').value,
+        album_name: $('hot-album-name').value.trim(),
+        workers: parseInt($('hot-workers').value, 10) || 3,
+        archive: $('hot-archive').checked,
+        favorite: $('hot-favorite').checked,
+        source_action: $('hot-source-action').value,
+        move_to_dir: $('hot-move-dir').value.trim(),
+    };
+    if (!editId && $('hot-include-existing').checked) payload.include_existing = true;
+    // Если в режиме move поле move_to_dir пустое — передаём undefined чтобы сервер подставил дефолт
+    if (payload.source_action === 'move' && !payload.move_to_dir) payload.move_to_dir = '';
+
+    setStatusText('hot-form-status', 'Проверяю папку и сохраняю...');
+    try {
+        const url = editId ? `/api/hot-folders/${encodeURIComponent(editId)}/update` : '/api/hot-folders';
+        const r = await fetch(url, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        });
+        const d = await r.json();
+        if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+        hotFormReset();
+        if (d.hot_folders) renderHotFolders(d.hot_folders);
+        setStatusText('hot-form-status', editId ? 'Правило обновлено.' : 'Горячая папка добавлена и уже отслеживается!', 'ok');
+        showSnackbar(editId ? 'Правило горячей папки сохранено' : 'Горячая папка добавлена');
+        if (!editId && payload.include_existing) {
+            await fetch('/api/hot-folders/scan-now', { method: 'POST' }).catch(() => {});
+            loadHotFolders();
+        }
+    } catch (e) {
+        setStatusText('hot-form-status', e.message, 'err');
+    }
+}
+
+function renderHotFolders(hf) {
+    hotRulesCache = hf.rules || [];
+    const rules = hotRulesCache;
+    const enabledCount = rules.filter((r) => r.enabled).length;
+    const totalQueued = rules.reduce((s, r) => s + (r.queued_session || 0), 0);
+    $('hot-summary').innerHTML = `<div><div>${icon(hf.running ? 'check' : 'error', 'sm')}<span><b>Движок горячих папок ${hf.running ? 'работает' : 'остановлен'}</b> · папок в списке: ${rules.length} (активных: ${enabledCount}) · поставлено в очередь за сессию: <b>${totalQueued}</b></span></div><div class="field-hint" style="margin-top:4px;">Файл попадает в загрузку только после проверки, что он полностью записан и его размер не меняется (для больших видео пауза больше).</div></div>`;
+
+    const list = $('hot-rules-list');
+    if (!rules.length) {
+        list.innerHTML = `<div class="empty-state">Пока нет горячих папок — добавьте первую выше. Файлы, которые вы положите в неё, будут сами уходить в Google Photos.</div>`;
+        return;
+    }
+    const modeLabels = { per_folder: 'альбом по имени папки', single: 'один альбом', none: 'без альбома' };
+    list.innerHTML = rules.map((r) => {
+        const chips = [];
+        chips.push(`<span class="chip">файлы: ${{ all: 'все', image: 'фото', video: 'видео' }[r.media_type] || 'все'}${r.recursive ? ' + подпапки' : ''}</span>`);
+        chips.push(`<span class="chip">${modeLabels[r.album_mode] || r.album_mode}${r.album_mode === 'single' && r.album_name ? ': ' + escapeHtml(r.album_name) : ''}</span>`);
+        if (r.archive) chips.push(`<span class="chip primary">Архив</span>`);
+        if (r.favorite) chips.push(`<span class="chip primary">★ Избранное</span>`);
+        if (r.source_action === 'move') chips.push(`<span class="chip">→ перемещать в ${escapeHtml(r.move_dir_effective || '_Загружено')}</span>`);
+        if (r.source_action === 'delete') chips.push(`<span class="chip warn">удалять исходник после Google</span>`);
+
+        const chipCls = !r.watch_ok ? 'error' : (r.enabled ? 'success' : '');
+        const statsLine = `В очередь за сессию: <b>${r.queued_session || 0}</b>` +
+            (r.pending_stability ? ` · ждут записи/проверки: ${r.pending_stability}` : '') +
+            (r.last_error ? ` · <span style="color:var(--md-error);">Ошибка: ${escapeHtml(r.last_error)}</span>` : '');
+
+        return `<section class="sys-section">
+            <div class="hot-rule-head">
+                <div style="min-width:0;">
+                    <div class="sys-title">${escapeHtml((r.path || '').split(/[\\/]/).filter(Boolean).pop() || r.path)}</div>
+                    <div class="hot-rule-path">${escapeHtml(r.path)}</div>
+                </div>
+                <span class="chip ${chipCls}">${escapeHtml(r.status_text)}</span>
+            </div>
+            <div class="hot-rule-chips">${chips.join('')}</div>
+            <div class="field-hint" style="margin-top:8px;">${statsLine}</div>
+            <div class="actions" style="margin-top:10px;">
+                <button type="button" class="btn tonal" data-hot-act="pause" data-hot-id="${escapeHtml(r.id)}">${r.enabled ? 'Пауза' : 'Продолжить'}</button>
+                <button type="button" class="btn tonal" data-hot-act="existing" data-hot-id="${escapeHtml(r.id)}" title="Поставить в очередь уже лежащие в папке файлы, которые ещё не загружались движком">Догрузить существующие</button>
+                <button type="button" class="btn text" data-hot-act="edit" data-hot-id="${escapeHtml(r.id)}">Настроить</button>
+                <button type="button" class="btn text" data-hot-act="delete" data-hot-id="${escapeHtml(r.id)}" style="color:var(--md-error);">Удалить правило</button>
+            </div>
+        </section>`;
+    }).join('');
+}
+
+async function loadHotFolders() {
+    try {
+        const r = await fetch('/api/hot-folders');
+        const d = await r.json();
+        if (d && d.hot_folders) renderHotFolders(d.hot_folders);
+    } catch (e) { /* игнорируем временные ошибки */ }
+}
+
+function startHotPoll() {
+    if (hotPollTimer) clearInterval(hotPollTimer);
+    hotPollTimer = setInterval(() => {
+        const dlg = $('settings-dialog');
+        const panel = $('set-panel-hot');
+        if (!dlg.open || !panel || panel.hidden) return;
+        loadHotFolders();
+    }, 5000);
+}
+
+function initHotFoldersControls() {
+    $('set-tab-hot-btn').addEventListener('click', () => {
+        switchSettingsTab('hot');
+        loadHotFolders();
+        startHotPoll();
+    });
+    $('hot-album-mode').addEventListener('change', updateHotFormHints);
+    $('hot-source-action').addEventListener('change', updateHotFormHints);
+    $('hot-save-btn').addEventListener('click', saveHotRule);
+    $('hot-form-reset-btn').addEventListener('click', hotFormReset);
+    $('hot-pick-btn').addEventListener('click', async () => {
+        await pickNativePath('/api/dialog/select-folder', 'hot-path', 'hot-pick-btn', 'Открываю...');
+    });
+    $('hot-pick-move-btn').addEventListener('click', async () => {
+        await pickNativePath('/api/dialog/select-folder', 'hot-move-dir', 'hot-pick-move-btn', 'Открываю...');
+    });
+    $('hot-refresh-btn').addEventListener('click', loadHotFolders);
+    $('hot-scan-now-btn').addEventListener('click', async () => {
+        const btn = $('hot-scan-now-btn');
+        btn.disabled = true;
+        try {
+            const r = await fetch('/api/hot-folders/scan-now', { method: 'POST' });
+            const d = await r.json();
+            if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+            if (d.hot_folders) renderHotFolders(d.hot_folders);
+            showSnackbar(d.queued ? `В очередь поставлено новых файлов: ${d.queued}` : 'Новых дописанных файлов для загрузки сейчас нет');
+        } catch (e) {
+            showSnackbar(`Ошибка проверки: ${e.message}`, 'error');
+        } finally {
+            btn.disabled = false;
+        }
+    });
+
+    $('hot-rules-list').addEventListener('click', async (e) => {
+        const btn = e.target.closest('[data-hot-act]');
+        if (!btn) return;
+        const rid = btn.dataset.hotId;
+        const act = btn.dataset.hotAct;
+        const rule = hotRulesCache.find((r) => r.id === rid);
+        if (!rule) return;
+        try {
+            if (act === 'edit') {
+                hotFormFill(rule);
+                $('hot-form-section').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                return;
+            }
+            if (act === 'delete') {
+                if (!confirm(`Удалить правило наблюдения для «${rule.path}»?\nФайлы в самой папке останутся нетронутыми.`)) return;
+            }
+            if (act === 'existing') {
+                if (!confirm(`Поставить в очередь уже существующие файлы из «${rule.path}», которые ещё не загружались этим правилом?`)) return;
+            }
+            btn.disabled = true;
+            let url = '';
+            let body = '{}';
+            if (act === 'pause') { url = `/api/hot-folders/${rid}/enabled`; body = JSON.stringify({ enabled: !rule.enabled }); }
+            if (act === 'existing') { url = `/api/hot-folders/${rid}/scan-existing`; body = '{}'; }
+            if (act === 'delete') { url = `/api/hot-folders/${rid}/delete`; body = '{}'; }
+            const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+            const d = await r.json();
+            if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+            if (d.hot_folders) renderHotFolders(d.hot_folders);
+            if (act === 'existing') {
+                showSnackbar(d.queued ? `Добавлено существующих файлов в очередь: ${d.queued}` : 'Новых существующих файлов для догрузки не найдено');
+            }
+            if (act === 'delete' && $('hot-edit-id').value === rid) hotFormReset();
+        } catch (err) {
+            setStatusText('hot-form-status', err.message, 'err');
+            showSnackbar(err.message, 'error');
+        }
+    });
+    updateHotFormHints();
+}
 
 /* ------------------------------------------------------------------------- */
 /* Вкладка «Система» в настройках: Git-обновление, трей, автозагрузка, ПКМ, LAN */
@@ -2010,6 +2264,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     initTreeControlsPc();
     initSettingsControls();
     initSystemControls();
+    initHotFoldersControls();
     initContextDialogControls();
     loadAppSettingsToForm();
 

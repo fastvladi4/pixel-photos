@@ -10,6 +10,7 @@
 
 import logging
 import os
+import random
 import re
 import threading
 import time
@@ -208,14 +209,24 @@ class GooglePhotosUploader:
         archive: bool = False,
         favorite: bool = False,
         progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+        defer_flags: bool = False,
     ) -> Dict[str, Any]:
         """Загружает один файл. Возвращает словарь результата."""
         abs_path = os.path.abspath(file_path)
         file_name = os.path.basename(abs_path)
         if not os.path.isfile(abs_path):
             return {"success": False, "file_name": file_name, "error": f"Файл не найден: {abs_path}"}
-        if os.path.getsize(abs_path) == 0:
+        try:
+            file_size = os.path.getsize(abs_path)
+        except OSError as exc:
+            return {"success": False, "file_name": file_name, "error": str(exc)}
+        if file_size == 0:
             return {"success": False, "file_name": file_name, "error": "Файл пустой (0 байт) — загружать нечего"}
+
+        # Для больших видео/файлов (>=512 МБ) — до 5 попыток с более длинными паузами и джиттером:
+        # сеть и Google edge успевают восстановиться после обрыва большой передачи.
+        is_large = file_size >= 512 * 1024 * 1024
+        max_attempts = 5 if is_large else UPLOAD_ATTEMPTS
 
         _install_gpmc_error_capture()
         media_key = None
@@ -236,7 +247,7 @@ class GooglePhotosUploader:
         if hash_bytes is not None:
             target_arg = {Path(abs_path): {"hash": hash_bytes, "filename": file_name}}
 
-        for attempt in range(1, UPLOAD_ATTEMPTS + 1):
+        for attempt in range(1, max_attempts + 1):
             attempts = attempt
             with _GPMC_ERR_LOCK:
                 _LAST_GPMC_ERRORS.pop(abs_path, None)
@@ -245,7 +256,7 @@ class GooglePhotosUploader:
             try:
                 client = self._get_client()
                 logger.info("Загрузка через gpmc: %s (%s байт), попытка %s/%s",
-                            abs_path, os.path.getsize(abs_path), attempt, UPLOAD_ATTEMPTS)
+                            abs_path, file_size, attempt, max_attempts)
                 result = client.upload(
                     target=target_arg,
                     use_quota=use_quota,
@@ -276,12 +287,14 @@ class GooglePhotosUploader:
 
             # gpmc вернул пустой результат — повторяем только при похожей на
             # временную сетевой/серверной ошибке (обрыв соединения, 429, 5xx).
-            if attempt < UPLOAD_ATTEMPTS and _is_transient_error(last_error):
+            if attempt < max_attempts and _is_transient_error(last_error):
+                base_delay = ([4, 10, 20, 35][min(attempt - 1, 3)] if is_large else attempt * 2)
+                delay = round(base_delay + random.uniform(0.5, 2.5), 1)
                 logger.warning(
                     "Попытка %s/%s загрузить %s не удалась (%s) — повторяю через %s с",
-                    attempt, UPLOAD_ATTEMPTS, file_name, last_error or "gpmc вернул пустой ответ", attempt * 2,
+                    attempt, max_attempts, file_name, last_error or "gpmc вернул пустой ответ", delay,
                 )
-                time.sleep(attempt * 2)
+                time.sleep(delay)
                 continue
             break
 
@@ -305,30 +318,55 @@ class GooglePhotosUploader:
             "archived": False,
             "favorited": False,
             "warnings": [],
+            "dedup_key": dedup_key,
+            "deferred_flags": bool(defer_flags and (archive or favorite)),
         }
 
-        if archive or favorite:
+        sync_fav = favorite and not defer_flags
+        sync_arc = archive and not defer_flags
+        if sync_fav or sync_arc:
             if not dedup_key:
                 try:
                     dedup_key = self.dedup_key_for_file(abs_path)
+                    response["dedup_key"] = dedup_key
                 except Exception as exc:  # noqa: BLE001
                     response["warnings"].append(f"Не удалось вычислить SHA-1 для архива/избранного: {exc}")
                     dedup_key = None
             if dedup_key:
-                if favorite:
-                    try:
-                        client.api.set_favorite(dedup_key, True)
+                if sync_fav:
+                    fav_ok = False
+                    fav_err = None
+                    for fa in range(1, 4):
+                        try:
+                            client.api.set_favorite(dedup_key, True)
+                            fav_ok = True
+                            break
+                        except Exception as exc:  # noqa: BLE001
+                            fav_err = exc
+                            if fa < 3:
+                                time.sleep(fa * 2)
+                    if fav_ok:
                         response["favorited"] = True
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning("Не удалось добавить %s в избранное: %s", file_name, exc)
-                        response["warnings"].append(f"Избранное: {exc}")
-                if archive:
-                    try:
-                        client.api.set_archived([dedup_key], True)
+                    else:
+                        logger.warning("Не удалось добавить %s в избранное: %s", file_name, fav_err)
+                        response["warnings"].append(f"Избранное: {fav_err}")
+                if sync_arc:
+                    arc_ok = False
+                    arc_err = None
+                    for aa in range(1, 4):
+                        try:
+                            client.api.set_archived([dedup_key], True)
+                            arc_ok = True
+                            break
+                        except Exception as exc:  # noqa: BLE001
+                            arc_err = exc
+                            if aa < 3:
+                                time.sleep(aa * 2)
+                    if arc_ok:
                         response["archived"] = True
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning("Не удалось добавить %s в архив: %s", file_name, exc)
-                        response["warnings"].append(f"Архив: {exc}")
+                    else:
+                        logger.warning("Не удалось добавить %s в архив: %s", file_name, arc_err)
+                        response["warnings"].append(f"Архив: {arc_err}")
 
         logger.info(
             "Загружено: %s -> media_key=%s%s%s",

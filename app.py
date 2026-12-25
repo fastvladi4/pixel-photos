@@ -30,6 +30,7 @@ from backend.core.auth_manager import AuthManager
 from backend.core.browser_login import BrowserLoginManager
 from backend.core.context_drafts import ContextDraftManager
 from backend.core.ingest import IngestManager
+from backend.core.folder_watch import FolderWatchManager
 from backend.core.server_control import SystemIntegration, get_lan_ipv4s, make_qr_svg
 from backend.core import updater
 from backend.core.google_auth import (
@@ -100,6 +101,7 @@ browser_login: BrowserLoginManager = None
 ingest_manager: IngestManager = None
 draft_manager: ContextDraftManager = None
 sys_integration: SystemIntegration = None
+hot_folders_manager: FolderWatchManager = None
 
 _SETTINGS_CACHE = {"mtime": None, "data": None}
 _SETTINGS_CACHE_LOCK = threading.Lock()
@@ -205,6 +207,18 @@ def get_sys_integration() -> SystemIntegration:
     return sys_integration
 
 
+def get_hot_folders_manager() -> FolderWatchManager:
+    global hot_folders_manager
+    if hot_folders_manager is None:
+        hot_folders_manager = FolderWatchManager(
+            jobs, ledger,
+            str(DATA_DIR / "hot_folders.json"),
+            str(DATA_DIR / "hot_folders_state.json"),
+            auto_start=True,
+        )
+    return hot_folders_manager
+
+
 def _has_active_jobs() -> int:
     if not jobs:
         return 0
@@ -241,7 +255,7 @@ def _start_pending_update_worker() -> None:
 
 
 def init_services() -> bool:
-    global auth_manager, uploader, ledger, jobs, browser_login, ingest_manager, draft_manager
+    global auth_manager, uploader, ledger, jobs, browser_login, ingest_manager, draft_manager, hot_folders_manager
     try:
         auth_manager = AuthManager(
             token_file=str(DATA_DIR / "tokens.json"),
@@ -260,6 +274,12 @@ def init_services() -> bool:
             zip_prepare_fn=_zip_prepare_root,
             take_workspaces_fn=_take_workspaces_dirs,
             cleanup_workspaces_fn=_cleanup_workspaces_now,
+        )
+        hot_folders_manager = FolderWatchManager(
+            jobs, ledger,
+            str(DATA_DIR / "hot_folders.json"),
+            str(DATA_DIR / "hot_folders_state.json"),
+            auto_start=True,
         )
         _start_pending_update_worker()
         logger.info("Сервисы инициализированы")
@@ -1721,10 +1741,140 @@ pause
     return Response(bat, mimetype="application/x-bat", headers={"Content-Disposition": "attachment; filename=PixelPhotos-LAN-Client-Install.bat"})
 
 
+# --- Горячие папки на сервере (авто-загрузка любых папок) ---
+
+@app.route("/api/hot-folders", methods=["GET", "POST"])
+def hot_folders_list_or_create():
+    mgr = get_hot_folders_manager()
+    if request.method == "GET":
+        return jsonify({"success": True, "hot_folders": mgr.get_status(), "active_jobs": _has_active_jobs()})
+    data = request.get_json(force=True, silent=True) or {}
+    if isinstance(data.get("rule"), dict):
+        data = data["rule"]
+    try:
+        rule = mgr.add_rule(data)
+        return jsonify({"success": True, "rule": rule, "hot_folders": mgr.get_status()})
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Ошибка создания правила горячей папки")
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/hot-folders/scan-now", methods=["POST"])
+def hot_folders_scan_now():
+    mgr = get_hot_folders_manager()
+    try:
+        queued = mgr.scan_once()
+        return jsonify({"success": True, "queued": queued, "hot_folders": mgr.get_status()})
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/hot-folders/<rid>/update", methods=["POST"])
+def hot_folders_update(rid: str):
+    data = request.get_json(force=True, silent=True) or {}
+    try:
+        rule = get_hot_folders_manager().update_rule(rid, data)
+        return jsonify({"success": True, "rule": rule, "hot_folders": get_hot_folders_manager().get_status()})
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except KeyError as exc:
+        return jsonify({"error": str(exc)}), 404
+
+
+@app.route("/api/hot-folders/<rid>/enabled", methods=["POST"])
+def hot_folders_enabled(rid: str):
+    data = request.get_json(force=True, silent=True) or {}
+    try:
+        rule = get_hot_folders_manager().set_rule_enabled(rid, bool(data.get("enabled", True)))
+        return jsonify({"success": True, "rule": rule, "hot_folders": get_hot_folders_manager().get_status()})
+    except KeyError as exc:
+        return jsonify({"error": str(exc)}), 404
+
+
+@app.route("/api/hot-folders/<rid>/delete", methods=["POST"])
+def hot_folders_delete(rid: str):
+    ok = get_hot_folders_manager().delete_rule(rid)
+    return jsonify({"success": True, "deleted": ok, "hot_folders": get_hot_folders_manager().get_status()})
+
+
+@app.route("/api/hot-folders/<rid>/scan-existing", methods=["POST"])
+def hot_folders_scan_existing(rid: str):
+    try:
+        res = get_hot_folders_manager().scan_existing(rid)
+        return jsonify({"success": True, **res, "hot_folders": get_hot_folders_manager().get_status()})
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except KeyError as exc:
+        return jsonify({"error": str(exc)}), 404
+
+
+@app.route("/api/system/shutdown", methods=["POST"])
+def system_shutdown():
+    """Мягкая остановка сервера (только с локального 127.0.0.1) — используется треем при перехвате и обновлении."""
+    remote = (request.remote_addr or "").split("%")[0]
+    if remote not in ("127.0.0.1", "::1", "localhost"):
+        return jsonify({"error": "Остановка сервера разрешена только локально с этого ПК"}), 403
+    data = request.get_json(force=True, silent=True) or {}
+    if _has_active_jobs() and not data.get("force"):
+        return jsonify({"error": "Идёт загрузка файлов — остановка отклонена (используйте force только при крайней необходимости)", "code": "jobs_running"}), 409
+
+    def _bye():
+        time.sleep(0.7)
+        os._exit(0)
+
+    threading.Thread(target=_bye, name="shutdown-exit", daemon=True).start()
+    return jsonify({"success": True, "message": "Сервер завершается"})
+
+
+def _acquire_single_instance_lock():
+    """Файловый лок на весь срок жизни процесса: гарантирует ровно один сервер app.py.
+
+    На Windows SO_REUSEADDR в Werkzeug позволяет двум процессам сесть на один порт —
+    лок исключает это на уровне процессов, а запись server.pid делается только держателем лока.
+    """
+    lock_file = open(DATA_DIR / "server.lock", "a+b")
+    lock_file.seek(0)
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return lock_file
+    except OSError:
+        try:
+            lock_file.close()
+        except OSError:
+            pass
+        return None
+
+
 if __name__ == "__main__":
     logger.info("=" * 60)
     logger.info("Pixel Photos (PC, Pixel XL mode) - запуск")
     logger.info("=" * 60)
+
+    # Проверка уже отвечающего сервера до инициализации SQLite/потоков
+    port = int(os.environ.get("GP_PORT", str(APP_PORT)))
+    try:
+        import urllib.request
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/update/ping", timeout=1.2) as resp:
+            if resp.status == 200:
+                logger.info("Сервер уже запущен на порту %s — второй экземпляр не нужен, выход.", port)
+                raise SystemExit(0)
+    except SystemExit:
+        raise
+    except Exception:
+        pass  # Сервер не отвечает — можно стартовать
+
+    lock_handle = _acquire_single_instance_lock()
+    if lock_handle is None:
+        logger.warning("Другой экземпляр app.py уже держит server.lock — выход без записи server.pid.")
+        raise SystemExit(0)
+
     if not init_services():
         raise SystemExit("Не удалось инициализировать сервисы")
     pid_path = DATA_DIR / "server.pid"
@@ -1736,6 +1886,25 @@ if __name__ == "__main__":
     app_settings = _get_cached_app_settings()
     default_host = "0.0.0.0" if app_settings.get("lan_access") else "127.0.0.1"
     host = os.environ.get("GP_HOST") or default_host
-    port = int(os.environ.get("GP_PORT", str(APP_PORT)))
+
+    # На Windows запрещаем SO_REUSEADDR, чтобы два сервера физически не смогли разделить порт
+    if os.name == "nt":
+        try:
+            from werkzeug.serving import WSGIServer
+            WSGIServer.allow_reuse_address = False
+        except Exception:  # noqa: BLE001
+            pass
+
     logger.info("Откройте http://localhost:%s (bind %s)", port, host)
-    app.run(debug=debug, host=host, port=port, threaded=True, use_reloader=False)
+    try:
+        app.run(debug=debug, host=host, port=port, threaded=True, use_reloader=False)
+    finally:
+        try:
+            if pid_path.exists() and pid_path.read_text(encoding="ascii").strip() == str(os.getpid()):
+                pid_path.unlink(missing_ok=True)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            lock_handle.close()
+        except Exception:  # noqa: BLE001
+            pass

@@ -67,6 +67,9 @@ class TraySupervisor:
         self.status_text = "Сервер запускается..."
         self.icon = None
         self._restart_lock = threading.Lock()
+        self._known_terminal_jobs = set()
+        self._first_poll_done = False
+        self.notifications_enabled = self._load_notifications_enabled()
 
     def start_child(self) -> None:
         with self.lock:
@@ -98,14 +101,37 @@ class TraySupervisor:
             _log(f"Started server child pid={proc.pid}")
 
     def _wait_old_server_exit_and_takeover(self) -> None:
-        """Безопасно останавливает предыдущий сервер только по PID из data/server.pid (если это наш app.py)."""
+        """Мягко просит текущий сервер завершиться через локальный HTTP /api/system/shutdown.
+
+        Не убивает чужие PID через taskkill и не зависит от переиспользования PID в Windows.
+        Фолбэк на PID из server.pid — только если сервер старой версии и не знает про shutdown.
+        """
+        try:
+            req = urllib.request.Request(
+                f"{LOCAL_URL}/api/system/shutdown",
+                data=json.dumps({"force": True}).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=5) as r:
+                if r.status == 200:
+                    _log("Takeover: sent /api/system/shutdown to running server")
+        except Exception as exc:  # noqa: BLE001
+            _log(f"Takeover shutdown request note: {exc}")
+
+        deadline = time.time() + 10
+        while time.time() < deadline and _server_ready():
+            time.sleep(0.3)
+        if not _server_ready():
+            return
+
+        # Фолбэк для старого сервера без endpoint shutdown (по PID из server.pid и проверке cmdline)
         old_pid = None
         try:
             if SERVER_PID_FILE.exists():
                 old_pid = int(SERVER_PID_FILE.read_text(encoding="utf-8").strip())
         except Exception:  # noqa: BLE001
             pass
-        stopped = False
         if old_pid and old_pid != os.getpid() and process_alive(old_pid):
             try:
                 res = subprocess.run(
@@ -115,16 +141,13 @@ class TraySupervisor:
                 )
                 cmdline = (res.stdout or "").strip()
                 if "app.py" in cmdline:
-                    _log(f"Takeover: stopping previous app.py pid={old_pid}")
-                    subprocess.run(["taskkill", "/PID", str(old_pid), "/T", "/F"], capture_output=True, timeout=10)
-                    stopped = True
-            except Exception as exc:  # noqa: BLE001
-                _log(f"Takeover warning: {exc}")
-
-        if stopped:
-            deadline = time.time() + 15
-            while time.time() < deadline and _server_ready():
-                time.sleep(0.3)
+                    _log(f"Takeover fallback: stopping old app.py pid={old_pid}")
+                    subprocess.run(["taskkill", "/PID", str(old_pid), "/F"], capture_output=True, timeout=10)
+            except Exception:  # noqa: BLE001
+                pass
+        deadline = time.time() + 12
+        while time.time() < deadline and _server_ready():
+            time.sleep(0.3)
 
     def watchdog_loop(self) -> None:
         last_status_poll = 0.0
@@ -148,6 +171,14 @@ class TraySupervisor:
                         proc = self.child
                     if proc is not None and proc.poll() is not None:
                         _log(f"Server child exited with code {proc.returncode}")
+                        if _server_ready():
+                            # Порт уже обслуживает другой сервер (например, нашел себя и сдался дубль) —
+                            # НЕ плодим процессы и НЕ перезапускаем в цикле, а подключаемся к живому серверу.
+                            _log("Server already running externally — adopting it instead of spawning duplicates")
+                            with self.lock:
+                                self.child = None
+                            self.owns_child = False
+                            continue
                         if now - last_start_ts < 15:
                             rapid_failures += 1
                         else:
@@ -168,6 +199,33 @@ class TraySupervisor:
                 _log(f"Watchdog error: {exc}")
             time.sleep(2.0)
 
+    def _tray_settings_file(self) -> Path:
+        return BASE_DIR / "data" / "tray_settings.json"
+
+    def _load_notifications_enabled(self) -> bool:
+        try:
+            p = self._tray_settings_file()
+            if p.exists():
+                d = json.loads(p.read_text(encoding="utf-8"))
+                return bool(d.get("notifications", True))
+        except Exception:  # noqa: BLE001
+            pass
+        return True
+
+    def _save_notifications_enabled(self) -> None:
+        try:
+            self._tray_settings_file().write_text(
+                json.dumps({"notifications": bool(self.notifications_enabled)}), encoding="utf-8",
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def toggle_notifications(self, icon=None, item=None) -> None:
+        self.notifications_enabled = not self.notifications_enabled
+        self._save_notifications_enabled()
+        if self.icon:
+            self.icon.update_menu()
+
     def _refresh_status_text(self) -> None:
         if not _server_ready():
             self.status_text = "Сервер запускается (или перезапуск)..."
@@ -175,15 +233,51 @@ class TraySupervisor:
         try:
             with urllib.request.urlopen(f"{LOCAL_URL}/api/jobs", timeout=2.0) as r:
                 data = json.loads(r.read().decode("utf-8"))
-            jobs = [j for j in data.get("jobs", []) if j.get("status") in ("running", "queued")]
+            all_jobs = data.get("jobs", [])
+            jobs = [j for j in all_jobs if j.get("status") in ("running", "queued")]
             if jobs:
                 done = sum(j.get("done", 0) for j in jobs)
                 total = sum(j.get("total", 0) for j in jobs)
                 self.status_text = f"Загрузка: {done}/{total} (заданий: {len(jobs)})"
             else:
                 self.status_text = "Работает в фоне · готов к загрузке"
+
+            terminal = [j for j in all_jobs if j.get("status") in ("done", "cancelled", "error")]
+            term_ids = {j.get("id") for j in terminal if j.get("id")}
+            if not self._first_poll_done:
+                # При старте трея не вспоминаем старые завершённые задания
+                self._known_terminal_jobs = term_ids
+                self._first_poll_done = True
+                return
+            new_finished = [j for j in terminal if j.get("id") and j["id"] not in self._known_terminal_jobs]
+            self._known_terminal_jobs = term_ids
+            if new_finished and self.notifications_enabled and self.icon:
+                self._notify_finished(new_finished)
         except Exception:  # noqa: BLE001
             self.status_text = "Работает в фоне"
+
+    def _notify_finished(self, finished: list) -> None:
+        def _send():
+            try:
+                if len(finished) == 1:
+                    j = finished[0]
+                    title = "Pixel Photos — загрузка завершена"
+                    parts = [f"Загружено: {j.get('success', 0)}", f"ошибок: {j.get('failed', 0)}"]
+                    if j.get("skipped"):
+                        parts.append(f"пропущено: {j['skipped']}")
+                    albums = [a.get("name") for a in (j.get("albums") or []) if a.get("name") and not a.get("error")]
+                    if albums:
+                        parts.append("альбом " + (f"«{albums[0]}»" if len(albums) == 1 else f"{len(albums)}"))
+                    msg = " · ".join(parts)
+                else:
+                    title = "Pixel Photos — пачка загрузок завершена"
+                    ok = sum(j.get("success", 0) for j in finished)
+                    err = sum(j.get("failed", 0) for j in finished)
+                    msg = f"Заданий: {len(finished)} · загружено файлов: {ok} · ошибок: {err}"
+                self.icon.notify(msg[:240], title)
+            except Exception as exc:  # noqa: BLE001
+                _log(f"Notify error: {exc}")
+        threading.Thread(target=_send, daemon=True).start()
 
     # --- Действия меню ---
     def open_browser(self, icon=None, item=None) -> None:
@@ -332,6 +426,7 @@ def run_tray(takeover: bool = False, open_on_start: bool = False) -> int:
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Автозагрузка при входе в Windows", sup.toggle_autostart, checked=lambda item: sup.sysint.is_autostart_enabled()),
         pystray.MenuItem("Пункт «Загрузить через Pixel Photos» в ПКМ", sup.toggle_context_menu, checked=lambda item: sup.sysint.is_context_menu_enabled()),
+        pystray.MenuItem("Уведомления Windows о завершении загрузок", sup.toggle_notifications, checked=lambda item: sup.notifications_enabled),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Выход (остановить фоновый сервер)", sup.quit),
     )

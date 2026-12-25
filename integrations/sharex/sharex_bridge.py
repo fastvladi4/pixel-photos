@@ -405,6 +405,19 @@ class Bridge:
             return
         if not self.server_app_path or not Path(self.server_app_path).exists():
             return
+
+        # Если работает трей-супервизор Pixel Photos — сервером управляет он (перезапускает за пару секунд),
+        # чтобы мост и трей не запускали app.py одновременно и не создавали гонку за порт.
+        try:
+            sup_file = Path(self.server_app_path).resolve().parent / "data" / "supervisor.json"
+            if sup_file.exists() and time.time() - sup_file.stat().st_mtime < 20:
+                sup_data = json.loads(sup_file.read_text(encoding="utf-8"))
+                sup_pid = int(sup_data.get("pid") or 0)
+                if sup_pid and sup_pid != os.getpid() and process_alive(sup_pid):
+                    return
+        except Exception:  # noqa: BLE001
+            pass
+
         log("Локальный сервер Pixel Photos не отвечает — запускаю его в фоне...")
         try:
             app_path = str(Path(self.server_app_path).resolve())

@@ -3,6 +3,7 @@
 и создание альбомов Google Photos по папкам.
 """
 
+import base64
 import logging
 import os
 import queue
@@ -14,7 +15,8 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional
 
-from ..utils.file_utils import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
+from ..utils.file_utils import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, get_sha1_hash
+from .flag_batcher import FlagBatcher
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +137,25 @@ class Ledger:
             )
             self._conn.commit()
 
+    def update_flags(self, path: str, archived: Optional[bool] = None, favorite: Optional[bool] = None) -> None:
+        sets = []
+        params = []
+        if archived is not None:
+            sets.append("archived=?")
+            params.append(1 if archived else 0)
+        if favorite is not None:
+            sets.append("favorite=?")
+            params.append(1 if favorite else 0)
+        if not sets:
+            return
+        params.append(os.path.abspath(path))
+        with self._lock:
+            self._conn.execute(
+                f"UPDATE uploads SET {', '.join(sets)} WHERE id = (SELECT MAX(id) FROM uploads WHERE path=?)",
+                tuple(params),
+            )
+            self._conn.commit()
+
     def recent(self, limit: int = 100) -> List[Dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
@@ -186,10 +207,16 @@ class Ledger:
 class JobManager:
     """Очередь фоновых заданий загрузки (одно задание за раз, внутри — пул потоков)."""
 
-    def __init__(self, uploader, ledger: Ledger, max_history: int = 50):
+    def __init__(self, uploader, ledger: Ledger, max_history: int = 50, defer_flags: bool = True,
+                 large_threshold_mb: int = 1024, max_large_parallel: int = 2):
         self.uploader = uploader
         self.ledger = ledger
         self.max_history = max_history
+        self.defer_flags = bool(defer_flags)
+        self.large_threshold_mb = max(1, int(large_threshold_mb))
+        self.max_large_parallel = max(1, int(max_large_parallel))
+        self._batchers: Dict[str, FlagBatcher] = {}
+        self._large_sems: Dict[str, threading.BoundedSemaphore] = {}
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self._order: List[str] = []
         self._lock = threading.Lock()
@@ -213,6 +240,9 @@ class JobManager:
         album_key_namespace: Optional[str] = None,
         item_flags: Optional[Dict[str, Any]] = None,
         cleanup_dirs: Optional[list] = None,
+        source_action: Optional[str] = None,
+        source_move_dir: Optional[str] = None,
+        defer_flags: Optional[bool] = None,
     ) -> Dict[str, Any]:
         workers = max(1, min(8, int(workers or 3)))
         if album_mode not in ("per_folder", "single", "none"):
@@ -230,6 +260,11 @@ class JobManager:
             "skipped": 0,
             "current": None,
             "current_files": {},
+            "archived_count": 0,
+            "favorited_count": 0,
+            "flag_errors": 0,
+            "source_action_stats": {"moved": 0, "deleted": 0, "errors": 0},
+            "_flag_outcomes": {},
             "results": [],
             "albums": [],
             "error": None,
@@ -254,6 +289,9 @@ class JobManager:
                 "favorite": bool(favorite),
                 "cleanup_dir": cleanup_dir,
                 "cleanup_dirs": [str(d) for d in (cleanup_dirs or []) if d],
+                "source_action": source_action if source_action in ("delete", "move") else None,
+                "source_move_dir": (source_move_dir or "").strip(),
+                "defer_flags": self.defer_flags if defer_flags is None else bool(defer_flags),
                 "album_key_namespace": album_key_namespace,
                 "item_flags": {
                     os.path.abspath(k): {
@@ -379,21 +417,199 @@ class JobManager:
                     "_ts": now,
                 }
 
-        result = self.uploader.upload_media(
-            path,
-            folder_name=options["folder_name"],
-            archive=archive_flag,
-            favorite=favorite_flag,
-            progress_callback=on_progress,
+        # Ограничиваем параллелизм очень больших файлов (>=1 ГБ) — пачка многогигабайтных видео
+        # не должна бить в канал 8 потоками одновременно и валить друг друга Connection reset.
+        large_bytes = self.large_threshold_mb * 1024 * 1024
+        sem = None
+        acquired = False
+        if job_id and stat.st_size >= large_bytes:
+            with self._lock:
+                if job_id not in self._large_sems:
+                    self._large_sems[job_id] = threading.BoundedSemaphore(self.max_large_parallel)
+                sem = self._large_sems[job_id]
+            while not acquired:
+                if self._is_cancel_requested(job_id):
+                    return {"success": False, "file_name": os.path.basename(path), "error": "Задание отменено", "path": path}
+                acquired = sem.acquire(timeout=0.5)
+
+        defer = bool(
+            options.get("defer_flags", True)
+            and (archive_flag or favorite_flag)
+            and callable(getattr(self.uploader, "_get_client", None))
         )
+        try:
+            upload_kwargs = {
+                "folder_name": options["folder_name"],
+                "archive": False if defer else archive_flag,
+                "favorite": False if defer else favorite_flag,
+                "progress_callback": on_progress,
+            }
+            if defer:
+                upload_kwargs["defer_flags"] = True
+            result = self.uploader.upload_media(path, **upload_kwargs)
+        finally:
+            if acquired and sem is not None:
+                sem.release()
+
         if item_flag is not None and item_flag.get("album_name"):
             result["album_override"] = item_flag["album_name"]
         result.setdefault("path", path)
+        # Отложенные флаги: ставим в фоне через FlagBatcher, файл на диске больше не нужен
+        if defer and result.get("success") and (archive_flag or favorite_flag):
+            dedup_key = result.get("dedup_key")
+            if not dedup_key:
+                try:
+                    hash_bytes, _b64 = get_sha1_hash(path)
+                    dedup_key = base64.urlsafe_b64encode(hash_bytes).decode("ascii").rstrip("=")
+                    result["dedup_key"] = dedup_key
+                except Exception as exc:  # noqa: BLE001
+                    result.setdefault("warnings", []).append(f"Не удалось вычислить SHA-1 для флагов: {exc}")
+                    dedup_key = None
+            if dedup_key:
+                batcher = self._ensure_batcher(job_id) if job_id else None
+                if batcher is not None:
+                    result["flags_pending"] = True
+                    batcher.add(os.path.abspath(path), dedup_key, archive_flag, favorite_flag)
         try:
             self.ledger.record(path, result, stat.st_size, stat.st_mtime)
         except Exception:  # noqa: BLE001
             logger.exception("Не удалось записать результат в журнал: %s", path)
         return result
+
+    # ------------------------------------------------------------------
+    # Вспомогательное: отмена, отложенные флаги, пост-обработка исходников
+    # ------------------------------------------------------------------
+
+    def _is_cancel_requested(self, job_id: str) -> bool:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            return bool(job and job.get("cancel_requested"))
+
+    def _ensure_batcher(self, job_id: str) -> Optional[FlagBatcher]:
+        with self._lock:
+            if job_id in self._batchers:
+                return self._batchers[job_id]
+        batcher = FlagBatcher(
+            client_factory=self.uploader._get_client,
+            batch_size=50,
+            flush_interval=2.5,
+            on_flag=lambda p, kind, ok, err: self._record_flag_outcome(job_id, p, kind, ok, err),
+        )
+        with self._lock:
+            existing = self._batchers.get(job_id)
+            if existing is not None:
+                batcher.finish(timeout=5)
+                return existing
+            self._batchers[job_id] = batcher
+            return batcher
+
+    @staticmethod
+    def _apply_outcomes_to_entry(entry: Dict[str, Any], outcomes: Dict[Any, Any]) -> None:
+        p = os.path.abspath(entry.get("path") or "")
+        if not entry.get("success"):
+            return
+        a = outcomes.get((p, "archive"))
+        if a is not None:
+            ok, err = a
+            entry["archived"] = bool(ok)
+            if not ok:
+                msg = "Архив: " + str(err or "не удалось применить после повторов")
+                warns = entry.setdefault("warnings", [])
+                if msg not in warns:
+                    warns.append(msg)
+        f = outcomes.get((p, "favorite"))
+        if f is not None:
+            ok, err = f
+            entry["favorited"] = bool(ok)
+            if not ok:
+                msg = "Избранное: " + str(err or "не удалось применить после повторов")
+                warns = entry.setdefault("warnings", [])
+                if msg not in warns:
+                    warns.append(msg)
+
+    def _record_flag_outcome(self, job_id: str, path: str, kind: str, ok: bool, error: Optional[str]) -> None:
+        p = os.path.abspath(path)
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job:
+                return
+            outcomes = job.setdefault("_flag_outcomes", {})
+            outcomes[(p, kind)] = (bool(ok), error)
+            if ok:
+                job["archived_count" if kind == "archive" else "favorited_count"] = job.get("archived_count" if kind == "archive" else "favorited_count", 0) + 1
+            else:
+                job["flag_errors"] = job.get("flag_errors", 0) + 1
+            for entry in job["results"]:
+                if os.path.abspath(entry.get("path") or "") == p:
+                    self._apply_outcomes_to_entry(entry, outcomes)
+
+    def _finish_flags(self, job_id: str) -> None:
+        with self._lock:
+            batcher = self._batchers.pop(job_id, None)
+            if not batcher:
+                return
+            job = self._jobs.get(job_id)
+            if job and job.get("status") not in ("done", "cancelled"):
+                job["phase"] = "flags"
+                job["current"] = "Применяю архив и избранное..."
+        batcher.finish(timeout=180)
+
+        ledger_updates = []
+        with self._lock:
+            job = self._jobs.get(job_id)
+            outcomes = (job.get("_flag_outcomes") or {}) if job else {}
+            if job:
+                for entry in job["results"]:
+                    if entry.get("success"):
+                        p = os.path.abspath(entry.get("path") or "")
+                        if any((p, k) in outcomes for k in ("archive", "favorite")):
+                            ledger_updates.append((p, bool(entry.get("archived")), bool(entry.get("favorited"))))
+                for entry in job["results"]:
+                    self._apply_outcomes_to_entry(entry, outcomes)
+        for p, arc, fav in ledger_updates:
+            try:
+                self.ledger.update_flags(p, archived=arc, favorite=fav)
+            except Exception:  # noqa: BLE001
+                logger.warning("Не удалось обновить флаги в журнале для %s", p)
+
+    def _apply_source_action(self, path: str, options: Dict[str, Any]) -> tuple:
+        """Удаляет или перемещает ТОЛЬКО конкретный файл, успешно загруженный в Google.
+
+        Возвращает (статус 'deleted'|'moved'|None, текст_ошибки|None).
+        Никогда не удаляет папки целиком и не перезаписывает файлы в папке назначения.
+        """
+        action = options.get("source_action")
+        abs_path = os.path.abspath(path)
+        try:
+            if action == "delete":
+                if os.path.exists(abs_path):
+                    os.remove(abs_path)
+                return "deleted", None
+            if action == "move":
+                move_dir = (options.get("source_move_dir") or "").strip()
+                if not move_dir:
+                    return None, "Не указана папка назначения для перемещения"
+                move_abs = os.path.abspath(move_dir)
+                if os.path.commonpath([abs_path, move_abs]) == move_abs:
+                    # Уже в папке назначения (или глубже) — повторно не перемещаем
+                    return None, None
+                os.makedirs(move_abs, exist_ok=True)
+                name = os.path.basename(abs_path)
+                stem, ext = os.path.splitext(name)
+                dest = os.path.join(move_abs, name)
+                idx = 1
+                while os.path.exists(dest):
+                    dest = os.path.join(move_abs, f"{stem} ({idx}){ext}")
+                    idx += 1
+                try:
+                    os.replace(abs_path, dest)
+                except OSError:
+                    shutil.move(abs_path, dest)
+                return "moved", None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Не удалось применить пост-обработку (%s) к %s: %s", action, abs_path, exc)
+            return None, str(exc)[:200]
+        return None, None
 
     # ------------------------------------------------------------------
     # Основной цикл задания
@@ -404,9 +620,13 @@ class JobManager:
         try:
             self._run_job_inner(job_id)
         finally:
+            self._finish_flags(job_id)
             with self._lock:
+                self._large_sems.pop(job_id, None)
                 job = self._jobs.get(job_id)
                 opts = job["_options"] if job else {}
+                if job:
+                    job.pop("_flag_outcomes", None)
             if opts.get("cleanup_dir"):
                 shutil.rmtree(opts["cleanup_dir"], ignore_errors=True)
                 logger.info("Временная папка задания удалена: %s", opts["cleanup_dir"])
@@ -453,6 +673,12 @@ class JobManager:
                     path = futures[future]
                     result = {"success": False, "file_name": os.path.basename(path), "error": str(exc), "path": path}
 
+                # Пост-обработка исходника (горячие папки): ТОЛЬКО при подтверждённом успехе и media_key
+                if options.get("source_action") and result.get("success") and result.get("media_key"):
+                    sa_label, sa_err = self._apply_source_action(result.get("path") or futures[future], options)
+                    result["source_action"] = sa_label
+                    result["source_action_error"] = sa_err
+
                 with self._lock:
                     job = self._jobs.get(job_id)
                     if not job:
@@ -467,7 +693,7 @@ class JobManager:
                         job["failed"] += 1
                     job["current"] = None
                     job.setdefault("current_files", {}).pop(os.path.abspath(futures[future]), None)
-                    job["results"].append({
+                    entry = {
                         "path": result.get("path") or futures[future],
                         "file_name": result.get("file_name") or os.path.basename(futures[future]),
                         "success": bool(result.get("success")),
@@ -477,8 +703,18 @@ class JobManager:
                         "album_override": result.get("album_override"),
                         "archived": bool(result.get("archived")),
                         "favorited": bool(result.get("favorited")),
+                        "source_action": result.get("source_action"),
+                        "source_action_error": result.get("source_action_error"),
                         "warnings": result.get("warnings") or [],
-                    })
+                    }
+                    self._apply_outcomes_to_entry(entry, job.get("_flag_outcomes") or {})
+                    if result.get("source_action") == "deleted":
+                        job["source_action_stats"]["deleted"] += 1
+                    elif result.get("source_action") == "moved":
+                        job["source_action_stats"]["moved"] += 1
+                    if result.get("source_action_error"):
+                        job["source_action_stats"]["errors"] += 1
+                    job["results"].append(entry)
                     if len(job["results"]) > 500:
                         job["results"] = job["results"][-500:]
         finally:
@@ -489,20 +725,34 @@ class JobManager:
             if not job:
                 return
             if cancelled or job.get("cancel_requested"):
-                job["status"] = "cancelled"
-                job["phase"] = "done"
-                job["current"] = None
-                job["finished_at"] = time.time()
-                logger.info("Задание %s отменено", job_id)
-                return
-            job["phase"] = "albums" if options["album_mode"] != "none" else "done"
-            job["current"] = "Создаю альбомы..." if options["album_mode"] != "none" else None
+                do_cancel = True
+            else:
+                do_cancel = False
+        if do_cancel:
+            self._finish_flags(job_id)
+            with self._lock:
+                job = self._jobs.get(job_id)
+                if job:
+                    job["status"] = "cancelled"
+                    job["phase"] = "done"
+                    job["current"] = None
+                    job["finished_at"] = time.time()
+            logger.info("Задание %s отменено", job_id)
+            return
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job:
+                job["phase"] = "albums" if options["album_mode"] != "none" else "done"
+                job["current"] = "Создаю альбомы..." if options["album_mode"] != "none" else None
 
         if options["album_mode"] != "none":
             try:
                 self._create_albums(job_id, options)
             except Exception:  # noqa: BLE001
                 logger.exception("Ошибка создания альбомов для задания %s", job_id)
+
+        # Ждём завершения всех отложенных флагов (архив/избранное), чтобы «Готово» означало действительно готово
+        self._finish_flags(job_id)
 
         with self._lock:
             job = self._jobs.get(job_id)

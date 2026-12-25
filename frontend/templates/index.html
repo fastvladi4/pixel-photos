@@ -358,7 +358,7 @@
             <div class="dialog-icon"><svg><use href="#i-settings"/></svg></div>
             <div class="dialog-title-wrap">
                 <div class="dialog-title">Настройки</div>
-                <div class="dialog-sub">Загрузка, ShareX, фоновый режим, обновления и локальная сеть</div>
+                <div class="dialog-sub">Загрузка, ShareX, горячие папки, фоновый режим и локальная сеть</div>
             </div>
             <button class="icon-btn" id="settings-close-btn" type="button" title="Закрыть"><svg><use href="#i-close"/></svg></button>
         </div>
@@ -366,6 +366,7 @@
             <div class="tabs" role="tablist" style="margin: 0 0 14px;">
                 <button class="tab active" type="button" id="set-tab-app-btn" role="tab">Приложение</button>
                 <button class="tab" type="button" id="set-tab-sharex-btn" role="tab">ShareX авто-загрузка</button>
+                <button class="tab" type="button" id="set-tab-hot-btn" role="tab">Горячие папки</button>
                 <button class="tab" type="button" id="set-tab-system-btn" role="tab">Система</button>
             </div>
 
@@ -454,6 +455,91 @@
                 </div>
             </details>
 
+            </div>
+
+            <div id="set-panel-hot" hidden>
+                <div id="hot-summary" class="info-banner" style="margin-bottom:12px;">Загрузка статуса горячих папок...</div>
+                <div class="actions" style="margin-bottom:12px;">
+                    <button class="btn tonal" id="hot-scan-now-btn" type="button"><svg class="icon sm"><use href="#i-refresh"/></svg>Проверить папки сейчас</button>
+                    <button class="btn text" id="hot-refresh-btn" type="button">Обновить список</button>
+                </div>
+
+                <section class="sys-section" id="hot-form-section">
+                    <div class="sys-title" id="hot-form-title">Добавить горячую папку</div>
+                    <p class="field-hint">Сервер следит за этой папкой прямо у себя (или за сетевой папкой <code>\\ПК\Папка</code>) и сам загружает новые фото/видео в Google Photos в фоне. ShareX при этом не трогается — это отдельный универсальный механизм.</p>
+                    <input type="hidden" id="hot-edit-id">
+                    <div class="field" style="margin-top:10px;">
+                        <label for="hot-path">Путь к папке на сервере</label>
+                        <div class="input-row">
+                            <div class="input-wrap">
+                                <svg class="icon input-icon"><use href="#i-folder"/></svg>
+                                <input type="text" id="hot-path" class="input with-icon" placeholder="D:\Фото\Для бэкапа или \\192.168.1.50\Photos" autocomplete="off">
+                            </div>
+                            <button class="btn tonal" id="hot-pick-btn" type="button">Окно папки</button>
+                        </div>
+                    </div>
+                    <div class="options-grid" style="margin-top:10px;">
+                        <div class="field">
+                            <label for="hot-media-type">Тип файлов</label>
+                            <select id="hot-media-type" class="input select">
+                                <option value="all" selected>Все медиа</option>
+                                <option value="image">Только фото</option>
+                                <option value="video">Только видео</option>
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label for="hot-album-mode">Альбомы</label>
+                            <select id="hot-album-mode" class="input select">
+                                <option value="per_folder" selected>По папкам (имя папки → альбом)</option>
+                                <option value="single">Один альбом на всё</option>
+                                <option value="none">Не создавать</option>
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label for="hot-album-name">Имя альбома (для «Один альбом»)</label>
+                            <input type="text" id="hot-album-name" class="input" placeholder="По умолчанию — имя папки" disabled>
+                        </div>
+                        <div class="field">
+                            <label for="hot-workers">Потоков загрузки</label>
+                            <select id="hot-workers" class="input select">
+                                <option value="1">1</option><option value="2">2</option><option value="3" selected>3</option>
+                                <option value="4">4</option><option value="6">6</option><option value="8">8</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="switch-column" style="margin-top:6px;">
+                        <label class="switch"><input type="checkbox" id="hot-recursive" checked><span class="switch-track"><span class="switch-thumb"></span></span><span>Включая подпапки (каждая подпапка → свой альбом)</span></label>
+                        <label class="switch"><input type="checkbox" id="hot-archive"><span class="switch-track"><span class="switch-thumb"></span></span><span>В Архив (скрытые)</span></label>
+                        <label class="switch"><input type="checkbox" id="hot-favorite"><span class="switch-track"><span class="switch-thumb"></span></span><span>В избранное</span></label>
+                        <label class="switch"><input type="checkbox" id="hot-include-existing"><span class="switch-track"><span class="switch-thumb"></span></span><span>Сразу загрузить уже лежащие в папке файлы (иначе — только новые после включения)</span></label>
+                    </div>
+
+                    <div class="field" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--md-outline-variant);">
+                        <label for="hot-source-action">Что делать с исходными файлами после подтверждения Google (дополнительно)</label>
+                        <select id="hot-source-action" class="input select">
+                            <option value="keep" selected>Оставить на месте (рекомендуется)</option>
+                            <option value="move">Перемещать в папку «Загружено»</option>
+                            <option value="delete">Удалять исходник с диска</option>
+                        </select>
+                    </div>
+                    <div class="field" id="hot-move-dir-wrap" style="display:none; margin-top:8px;">
+                        <label for="hot-move-dir">Папка для перемещённых (пусто — создать подпапку _Загружено внутри наблюдаемой)</label>
+                        <div class="input-row">
+                            <input type="text" id="hot-move-dir" class="input" placeholder="Оставьте пустым для <папка>\_Загружено" autocomplete="off">
+                            <button class="btn tonal" id="hot-pick-move-btn" type="button">Окно папки</button>
+                        </div>
+                    </div>
+                    <p class="field-hint" id="hot-action-hint" style="margin-top:6px;">Файлы остаются на месте.</p>
+
+                    <div class="actions" style="margin-top:12px;">
+                        <button class="btn filled" id="hot-save-btn" type="button">Добавить горячую папку</button>
+                        <button class="btn text" id="hot-form-reset-btn" type="button">Очистить форму</button>
+                    </div>
+                    <div id="hot-form-status" class="manual-status"></div>
+                </section>
+
+                <div class="sys-title" style="margin: 10px 0 8px;">Настроенные папки</div>
+                <div id="hot-rules-list"></div>
             </div>
 
             <div id="set-panel-system" hidden>
