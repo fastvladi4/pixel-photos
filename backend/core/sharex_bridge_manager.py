@@ -64,9 +64,11 @@ def validate_bridge_config(cfg: dict) -> dict:
         raise ValueError("Адрес сервера должен начинаться с http:// или https://")
     result["server"] = server
 
-    watch = str(cfg.get("watch_folder") or "").strip()
+    watch = str(cfg.get("watch_folder") or "").strip().strip('"')
     if not watch:
         raise ValueError("Укажите папку скриншотов ShareX")
+    if not os.path.isdir(watch):
+        raise ValueError(f"Папка ShareX не найдена: {watch}. Укажите существующий путь вручную.")
     result["watch_folder"] = watch
     result["album_name"] = str(cfg.get("album_name") or "").strip()
     result["archive"] = bool(cfg.get("archive", True))

@@ -46,17 +46,17 @@ class ShareXBridgeSettingsTests(unittest.TestCase):
             bmod.STATUS_PATH = Path(tmp) / "status.json"
             bmod.PID_PATH = Path(tmp) / "bridge.pid"
             try:
-                first = sbm.apply_bridge_settings({}, port=5000, autostart=False, ensure_running=False)
+                first = sbm.apply_bridge_settings({"watch_folder": str(Path(tmp))}, port=5000, autostart=False, ensure_running=False)
                 first_start = first["config"]["start_after"]
                 self.assertTrue(first["config"]["archive"])
                 self.assertTrue(first["config"]["album_from_parent"])
 
                 time.sleep(0.01)
-                upd = sbm.apply_bridge_settings({"archive": False, "album_from_parent": True}, port=5000, autostart=False, ensure_running=False)
+                upd = sbm.apply_bridge_settings({"watch_folder": str(Path(tmp)), "archive": False, "album_from_parent": True}, port=5000, autostart=False, ensure_running=False)
                 self.assertFalse(upd["config"]["archive"])
                 self.assertEqual(upd["config"]["start_after"], first_start)
 
-                reset = sbm.apply_bridge_settings({"sync_existing": True}, port=5000, reset_baseline=True, autostart=False, ensure_running=False)
+                reset = sbm.apply_bridge_settings({"watch_folder": str(Path(tmp)), "sync_existing": True}, port=5000, reset_baseline=True, autostart=False, ensure_running=False)
                 self.assertFalse(reset["config"]["sync_existing"])
                 self.assertGreater(reset["config"]["start_after"], first_start)
             finally:
@@ -132,8 +132,8 @@ class FolderTreeAndItemFlagsTests(unittest.TestCase):
                 r2 = client.post("/api/upload/path", json={"items": items, "workers": 4})
             self.assertEqual(r2.status_code, 200)
             kwargs = fake_jobs.start_job.call_args.kwargs
-            self.assertEqual(kwargs["item_flags"][str(sub_a / "a1.jpg")], {"archive": True, "favorite": False})
-            self.assertEqual(kwargs["item_flags"][str(sub_b / "b1.jpg")], {"archive": False, "favorite": True})
+            self.assertEqual(kwargs["item_flags"][str(sub_a / "a1.jpg")], {"archive": True, "favorite": False, "album_name": ""})
+            self.assertEqual(kwargs["item_flags"][str(sub_b / "b1.jpg")], {"archive": False, "favorite": True, "album_name": ""})
             self.assertEqual(len(fake_jobs.start_job.call_args.args[0]), 2)
 
 

@@ -116,6 +116,8 @@ class BridgeServerEndpointsTests(unittest.TestCase):
         text = r2.data.decode("ascii")
         self.assertIn('set "SERVER_URL=http://192.168.1.50:5000"', text)
         self.assertIn("/api/sharex/bridge.py", text)
+        self.assertIn("\r\n", text)
+        self.assertNotIn("%*", text)
 
     def test_original_name_field_used(self):
         app_module.init_services()

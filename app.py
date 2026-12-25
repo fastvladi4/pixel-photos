@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zipfile
 from datetime import datetime
@@ -73,6 +74,7 @@ app = Flask(
 )
 app.config["SECRET_KEY"] = os.urandom(24)
 app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024 * 1024  # 32 ГБ (больше лимита Google Photos на видео ~20 ГБ)
+app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0  # локальное приложение: всегда свежие static JS/CSS
 
 
 @app.errorhandler(RequestEntityTooLarge)
@@ -350,6 +352,15 @@ def upload_path():
             media_type = "all"
 
         item_flags = {}
+        cleanup_dirs = []
+        workspace_ids = data.get("workspace_ids") or []
+        if workspace_ids:
+            with ZIP_WS_LOCK:
+                for wid in workspace_ids:
+                    ws_dir = ZIP_WORKSPACES.get(str(wid))
+                    if ws_dir and os.path.isdir(ws_dir) and ws_dir not in cleanup_dirs:
+                        cleanup_dirs.append(ws_dir)
+
         items = data.get("items")
         if isinstance(items, list) and items:
             paths = []
@@ -363,6 +374,7 @@ def upload_path():
                 item_flags[p] = {
                     "favorite": bool(entry.get("favorite")),
                     "archive": bool(entry.get("archive")),
+                    "album_name": (entry.get("album_name") or "").strip(),
                 }
             if not paths:
                 return jsonify({"error": "Не выбрано поддерживаемых файлов"}), 400
@@ -406,7 +418,12 @@ def upload_path():
             archive=archive,
             favorite=favorite,
             item_flags=item_flags or None,
+            cleanup_dirs=cleanup_dirs,
         )
+        if cleanup_dirs:
+            with ZIP_WS_LOCK:
+                for wid in workspace_ids:
+                    ZIP_WORKSPACES.pop(str(wid), None)
         return jsonify({"success": True, "job": job})
     except Exception as exc:  # noqa: BLE001
         logger.exception("Ошибка запуска загрузки папки")
@@ -573,8 +590,14 @@ if errorlevel 1 (
     exit /b 1
 )
 set "PYCMD=python"
-where pythonw.exe >nul 2>nul && set "PYCMD=pythonw"
-"%PYCMD%" "%APP_DIR%\\sharex_bridge.py" install --server "%SERVER_URL%" --yes %*
+where python.exe >nul 2>nul
+if errorlevel 1 set "PYCMD=py"
+"%PYCMD%" "%APP_DIR%\\sharex_bridge.py" install --server "%SERVER_URL%" --yes
+if errorlevel 1 (
+    echo Installation stopped. Check the error message above.
+    pause
+    exit /b 1
+)
 timeout /t 3 /nobreak >nul
 echo.
 echo Pixel Photos ShareX Auto-Bridge installed and started.
@@ -582,9 +605,10 @@ echo ShareX hotkeys were NOT changed. New screenshots will be uploaded automatic
 echo.
 pause
 """
+    bat = bat.replace("\n", "\r\n")
     return Response(
         bat,
-        mimetype="application/x-bat; charset=ascii",
+        mimetype="application/x-bat",
         headers={"Content-Disposition": "attachment; filename=PixelPhotos-ShareX-Auto-Install.bat"},
     )
 
@@ -693,6 +717,102 @@ def _extract_zip_media(zip_path: str, dest_dir: str, media_type: str = "all") ->
     if skipped_unsafe:
         logger.warning("Пропущено небезопасных путей в ZIP: %s", skipped_unsafe)
     return extracted
+
+
+ZIP_WORKSPACES = {}
+ZIP_WS_LOCK = threading.Lock()
+
+
+def _create_zip_workspace(zip_path: str, media_type: str) -> dict:
+    """Распаковывает ZIP во временную папку и строит дерево для выбора файлов."""
+    extract_dir = tempfile.mkdtemp(prefix="gp_zip_ws_")
+    try:
+        files = _extract_zip_media(zip_path, extract_dir, media_type)
+        if not files:
+            shutil.rmtree(extract_dir, ignore_errors=True)
+            raise ValueError("В ZIP-архиве не найдено медиафайлов выбранного типа")
+        archive_name = os.path.splitext(os.path.basename(zip_path))[0] or "Archive"
+        root = _build_tree_node(extract_dir, archive_name, [50000], "all")
+        ws_id = os.path.basename(extract_dir)
+        with ZIP_WS_LOCK:
+            # Чистим старые недоиспользованные workspace при большом количестве
+            if len(ZIP_WORKSPACES) > 25:
+                for old_id, old_dir in list(ZIP_WORKSPACES.items())[:10]:
+                    shutil.rmtree(old_dir, ignore_errors=True)
+                    ZIP_WORKSPACES.pop(old_id, None)
+            ZIP_WORKSPACES[ws_id] = extract_dir
+        return {
+            "success": True,
+            "workspace_id": ws_id,
+            "name": archive_name,
+            "root": root,
+            "file_count": len(files),
+        }
+    except Exception:
+        shutil.rmtree(extract_dir, ignore_errors=True)
+        raise
+
+
+@app.route("/api/zip/prepare", methods=["POST"])
+def zip_prepare():
+    """Подготовка локального ZIP-архива к отображению в дереве (без загрузки в Google)."""
+    try:
+        if not auth_manager.is_authenticated():
+            return jsonify({"error": "Аккаунт не подключён. Войдите через Google."}), 401
+        data = request.get_json(force=True, silent=True) or {}
+        raw_path = (data.get("path") or "").strip().strip('"')
+        if not raw_path:
+            return jsonify({"error": "Укажите путь к ZIP-архиву"}), 400
+        zip_path = os.path.abspath(raw_path)
+        if not os.path.isfile(zip_path) or not zipfile.is_zipfile(zip_path):
+            return jsonify({"error": f"ZIP-архив не найден или повреждён: {zip_path}"}), 400
+        media_type = data.get("media_type") or "all"
+        if media_type not in ("all", "image", "video"):
+            media_type = "all"
+        # Временное имя папки используем только как ключ; отображаемое имя — от оригинального архива
+        result = _create_zip_workspace(zip_path, media_type)
+        result["name"] = os.path.splitext(os.path.basename(zip_path))[0] or "Archive"
+        result["root"]["name"] = result["name"]
+        return jsonify(result)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Ошибка подготовки ZIP")
+        return jsonify({"error": str(exc)}), 400
+
+
+@app.route("/api/zip/prepare-upload", methods=["POST"])
+def zip_prepare_upload():
+    """Приём ZIP-файла из браузера (drag & drop) → распаковка → дерево содержимого."""
+    zip_tmp = None
+    try:
+        if not auth_manager.is_authenticated():
+            return jsonify({"error": "Аккаунт не подключён. Войдите через Google."}), 401
+        if "file" not in request.files or not request.files["file"].filename:
+            return jsonify({"error": "ZIP-файл не передан"}), 400
+        file_storage = request.files["file"]
+        orig_name = _safe_original_name(file_storage.filename)
+        if not orig_name.lower().endswith(".zip"):
+            return jsonify({"error": "Файл должен иметь расширение .zip"}), 400
+        zip_tmp = _save_uploaded_file(file_storage)
+        if not zipfile.is_zipfile(zip_tmp):
+            return jsonify({"error": "Файл не является корректным ZIP-архивом"}), 400
+        media_type = request.form.get("media_type") or "all"
+        if media_type not in ("all", "image", "video"):
+            media_type = "all"
+        result = _create_zip_workspace(zip_tmp, media_type)
+        archive_name = os.path.splitext(orig_name)[0] or "Archive"
+        result["name"] = archive_name
+        result["root"]["name"] = archive_name
+        return jsonify(result)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Ошибка распаковки загруженного ZIP")
+        return jsonify({"error": str(exc)}), 400
+    finally:
+        if zip_tmp:
+            shutil.rmtree(os.path.dirname(zip_tmp), ignore_errors=True)
 
 
 @app.route("/api/upload/zip", methods=["POST"])
@@ -864,7 +984,7 @@ def _build_tree_node(path: str, name: str, budget: list, media_type: str):
                     "path": entry.path,
                     "size": int(st.st_size),
                     "file_count": 1,
-                    "created": float(st.st_ctime),
+                    "created": float(st.st_mtime),
                     "mtime": float(st.st_mtime),
                     "children": [],
                 })
@@ -873,8 +993,8 @@ def _build_tree_node(path: str, name: str, budget: list, media_type: str):
 
     try:
         st_root = os.stat(path)
-        created = float(st_root.st_ctime)
         mtime = float(st_root.st_mtime)
+        created = mtime
     except OSError:
         created = time.time()
         mtime = created
@@ -901,6 +1021,21 @@ def fs_tree():
         if not raw_path:
             return jsonify({"error": "Укажите путь к папке"}), 400
         abs_path = os.path.abspath(raw_path)
+        if os.path.isfile(abs_path):
+            if zipfile.is_zipfile(abs_path) or abs_path.lower().endswith(".zip"):
+                return jsonify({"error": "Для ZIP используйте /api/zip/prepare"}), 400
+            media_type = data.get("media_type") or "all"
+            ext = os.path.splitext(abs_path)[1].lower()
+            if not _ext_allowed(ext, media_type):
+                return jsonify({"error": f"Файл не подходит под выбранный тип медиа: {abs_path}"}), 400
+            st = os.stat(abs_path)
+            name = os.path.basename(abs_path)
+            root = {
+                "type": "file", "name": name, "path": abs_path,
+                "size": int(st.st_size), "file_count": 1,
+                "created": float(st.st_mtime), "mtime": float(st.st_mtime), "children": [],
+            }
+            return jsonify({"success": True, "root": root, "truncated": False, "root_path": abs_path})
         if not os.path.isdir(abs_path):
             return jsonify({"error": f"Папка не найдена: {abs_path}"}), 400
         media_type = data.get("media_type") or "all"

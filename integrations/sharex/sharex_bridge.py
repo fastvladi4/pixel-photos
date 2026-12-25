@@ -69,9 +69,8 @@ def is_supported(filename: str) -> bool:
     return ext in IMAGE_EXT or ext in VIDEO_EXT
 
 
-def find_sharex_screenshots_dir() -> Path:
-    """Определяет реальную папку скриншотов из настроек ShareX (или стандартную)."""
-    docs = Path.home() / "Documents"
+def _windows_documents_dir() -> Path:
+    docs = Path(os.environ.get("USERPROFILE") or str(Path.home())) / "Documents"
     try:
         result = subprocess.run(
             ["powershell.exe", "-NoProfile", "-Command", "[Environment]::GetFolderPath('MyDocuments')"],
@@ -79,19 +78,45 @@ def find_sharex_screenshots_dir() -> Path:
         )
         out = (result.stdout or b"").decode("utf-8", errors="ignore").strip()
         if out:
-            docs = Path(out)
+            return Path(out)
     except Exception:  # noqa: BLE001
         pass
+    return docs
 
+
+def scan_standard_sharex_folder() -> "Path | None":
+    """Сканирует стандартные пути ShareX Screenshots. Возвращает существующую папку или None."""
+    docs = _windows_documents_dir()
+    user_profile = Path(os.environ.get("USERPROFILE") or str(Path.home()))
+    candidates = [
+        docs / "ShareX" / "Screenshots",
+        user_profile / "Documents" / "ShareX" / "Screenshots",
+        user_profile / "OneDrive" / "Documents" / "ShareX" / "Screenshots",
+    ]
+    seen = set()
+    for candidate in candidates:
+        key = str(candidate).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+def find_sharex_screenshots_dir() -> Path:
+    """Стандартная папка (если существует) или путь из ApplicationConfig.json."""
+    strict = scan_standard_sharex_folder()
+    if strict is not None:
+        return strict
+    docs = _windows_documents_dir()
     default_dir = docs / "ShareX" / "Screenshots"
     try:
         app_cfg_path = docs / "ShareX" / "ApplicationConfig.json"
         if app_cfg_path.exists():
             app_cfg = json.loads(app_cfg_path.read_text(encoding="utf-8-sig"))
             if app_cfg.get("UseCustomScreenshotsPath") and app_cfg.get("CustomScreenshotsPath"):
-                custom = Path(app_cfg["CustomScreenshotsPath"])
-                if custom.exists() or custom.parent.exists():
-                    return custom
+                return Path(app_cfg["CustomScreenshotsPath"])
     except Exception:  # noqa: BLE001
         pass
     return default_dir
@@ -522,6 +547,40 @@ def start_background_bridge() -> None:
 # CLI: install / run / status / stop / uninstall
 # ---------------------------------------------------------------------------
 
+def _resolve_install_folder(args) -> "Path | None":
+    """Сканирует стандартную папку ShareX; если не найдена — просит ввести вручную."""
+    if args.folder:
+        folder = Path(args.folder.strip().strip('"'))
+        if folder.is_dir():
+            return folder
+        print(f"[ОШИБКА] Указанная папка не найдена: {folder}")
+
+    if not args.folder:
+        found = scan_standard_sharex_folder()
+        if found is not None:
+            print(f"Папка скриншотов ShareX найдена по стандартному пути: {found}")
+            return found
+        print("[ОШИБКА] Папка скриншотов ShareX по стандартному пути не найдена "
+              f"(искали: {find_sharex_screenshots_dir()} и стандартные каталоги Documents).")
+
+    # Если мы в интерактивной консоли (например, запустили .bat руками) — просим ввести путь вручную
+    if sys.stdin.isatty():
+        while True:
+            try:
+                entered = input("Введите путь к папке скриншотов ShareX вручную (пусто — отмена): ").strip().strip('"')
+            except (EOFError, KeyboardInterrupt):
+                return None
+            if not entered:
+                return None
+            folder = Path(entered)
+            if folder.is_dir():
+                return folder
+            print(f"[ОШИБКА] Такой папки нет: {folder}. Попробуйте ещё раз.")
+
+    print("Невозможно продолжить: укажите существующую папку через --folder ПУТЬ и повторите.")
+    return None
+
+
 def install(args) -> int:
     APP_DIR.mkdir(parents=True, exist_ok=True)
     server = args.server
@@ -530,7 +589,11 @@ def install(args) -> int:
         server = entered or "http://127.0.0.1:5000"
     server = (server or "http://127.0.0.1:5000").rstrip("/")
 
-    watch_folder = args.folder or str(find_sharex_screenshots_dir())
+    folder = _resolve_install_folder(args)
+    if folder is None:
+        print("Установка прервана: папка скриншотов ShareX не найдена.")
+        return 1
+    watch_folder = str(folder)
     existing_cfg = load_json(CONFIG_PATH, {})
 
     # Пути к app.py и venv-python — чтобы bridge мог сам поднять локальный сервер после перезагрузки

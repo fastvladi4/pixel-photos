@@ -212,6 +212,7 @@ class JobManager:
         cleanup_dir: Optional[str] = None,
         album_key_namespace: Optional[str] = None,
         item_flags: Optional[Dict[str, Any]] = None,
+        cleanup_dirs: Optional[list] = None,
     ) -> Dict[str, Any]:
         workers = max(1, min(8, int(workers or 3)))
         if album_mode not in ("per_folder", "single", "none"):
@@ -251,9 +252,14 @@ class JobManager:
                 "archive": bool(archive),
                 "favorite": bool(favorite),
                 "cleanup_dir": cleanup_dir,
+                "cleanup_dirs": [str(d) for d in (cleanup_dirs or []) if d],
                 "album_key_namespace": album_key_namespace,
                 "item_flags": {
-                    os.path.abspath(k): (bool(v.get("favorite")), bool(v.get("archive")))
+                    os.path.abspath(k): {
+                        "favorite": bool(v.get("favorite")),
+                        "archive": bool(v.get("archive")),
+                        "album_name": (v.get("album_name") or "").strip(),
+                    }
                     for k, v in (item_flags or {}).items()
                     if isinstance(v, dict)
                 },
@@ -318,10 +324,14 @@ class JobManager:
         except OSError as exc:
             return {"success": False, "file_name": os.path.basename(path), "error": str(exc), "path": path}
 
+        flags_map = options.get("item_flags") or {}
+        item_flag = flags_map.get(os.path.abspath(path))
+        album_override = (item_flag.get("album_name") or "") if item_flag else ""
+
         if options["skip_uploaded"]:
             existing_key = self.ledger.get_uploaded(path, stat.st_size, stat.st_mtime)
             if existing_key:
-                return {
+                skipped_res = {
                     "success": True,
                     "skipped": True,
                     "file_name": os.path.basename(path),
@@ -330,17 +340,20 @@ class JobManager:
                     "file_id_hex": existing_key,
                     "file_size": stat.st_size,
                 }
+                if album_override:
+                    skipped_res["album_override"] = album_override
+                return skipped_res
 
-        flags_map = options.get("item_flags") or {}
-        item_flag = flags_map.get(os.path.abspath(path))
-        archive_flag = item_flag[1] if item_flag is not None else options["archive"]
-        favorite_flag = item_flag[0] if item_flag is not None else options["favorite"]
+        archive_flag = item_flag["archive"] if item_flag is not None else options["archive"]
+        favorite_flag = item_flag["favorite"] if item_flag is not None else options["favorite"]
         result = self.uploader.upload_media(
             path,
             folder_name=options["folder_name"],
             archive=archive_flag,
             favorite=favorite_flag,
         )
+        if item_flag is not None and item_flag.get("album_name"):
+            result["album_override"] = item_flag["album_name"]
         result.setdefault("path", path)
         try:
             self.ledger.record(path, result, stat.st_size, stat.st_mtime)
@@ -359,10 +372,13 @@ class JobManager:
         finally:
             with self._lock:
                 job = self._jobs.get(job_id)
-                cleanup_dir = job["_options"].get("cleanup_dir") if job else None
-            if cleanup_dir:
-                shutil.rmtree(cleanup_dir, ignore_errors=True)
-                logger.info("Временная папка задания удалена: %s", cleanup_dir)
+                opts = job["_options"] if job else {}
+            if opts.get("cleanup_dir"):
+                shutil.rmtree(opts["cleanup_dir"], ignore_errors=True)
+                logger.info("Временная папка задания удалена: %s", opts["cleanup_dir"])
+            for d in opts.get("cleanup_dirs") or []:
+                shutil.rmtree(d, ignore_errors=True)
+                logger.info("Временная папка задания удалена: %s", d)
 
     def _run_job_inner(self, job_id: str) -> None:
         with self._lock:
@@ -423,6 +439,7 @@ class JobManager:
                         "skipped": bool(result.get("skipped")),
                         "error": result.get("error"),
                         "media_key": result.get("media_key") or result.get("file_id_hex"),
+                        "album_override": result.get("album_override"),
                         "archived": bool(result.get("archived")),
                         "favorited": bool(result.get("favorited")),
                         "warnings": result.get("warnings") or [],
@@ -490,22 +507,25 @@ class JobManager:
             root_dir_norm = os.path.normpath(options["root_dir"]) if options.get("root_dir") else None
             namespace = options.get("album_key_namespace")
             for item in successful:
-                path = item.get("path") or ""
-                directory_abs = os.path.normpath(os.path.dirname(os.path.abspath(path))) if path else (root_dir_norm or "")
-                if root_dir_norm and directory_abs == root_dir_norm:
-                    name = options.get("root_name") or "Album"
+                override_name = (item.get("album_override") or "").strip()
+                if override_name:
+                    name = override_name
+                    directory_key = "album:" + override_name.lower()
                 else:
-                    name = os.path.basename(directory_abs.rstrip("\\/")) or options.get("root_name") or "Album"
-
-                if namespace:
-                    # Стабильный ключ для ZIP: не зависит от временной папки распаковки
-                    if root_dir_norm:
-                        rel = os.path.relpath(directory_abs, root_dir_norm)
-                        directory_key = namespace + (":root" if rel == "." else ":sub:" + rel.replace("\\", "/").lower())
+                    path = item.get("path") or ""
+                    directory_abs = os.path.normpath(os.path.dirname(os.path.abspath(path))) if path else (root_dir_norm or "")
+                    if root_dir_norm and directory_abs == root_dir_norm:
+                        name = options.get("root_name") or "Album"
                     else:
-                        directory_key = namespace + ":" + directory_abs.lower()
-                else:
-                    directory_key = directory_abs
+                        name = os.path.basename(directory_abs.rstrip("\\/")) or options.get("root_name") or "Album"
+                    if namespace:
+                        if root_dir_norm:
+                            rel = os.path.relpath(directory_abs, root_dir_norm)
+                            directory_key = namespace + (":root" if rel == "." else ":sub:" + rel.replace("\\", "/").lower())
+                        else:
+                            directory_key = namespace + ":" + directory_abs.lower()
+                    else:
+                        directory_key = directory_abs
 
                 group = groups.setdefault(directory_key, {"directory": directory_key, "name": name, "keys": [], "new_keys": []})
                 group["keys"].append(item["media_key"])
